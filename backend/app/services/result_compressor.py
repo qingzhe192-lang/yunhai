@@ -4,34 +4,97 @@ import statistics
 from collections import Counter
 from typing import Any, Dict, List
 
-TIME_COL_PATTERNS = re.compile(r"(date|month|year|day|time|quarter|week|日期|月份|时间)", re.IGNORECASE)
-DATE_VAL_PATTERN = re.compile(r"^\d{4}[-/]\d{2}([-/]\d{2})?$")
+TIME_COL_PATTERNS = re.compile(
+    r"(^|_)(date|month|year|quarter|week|day|time|hour)(_|$)|(日期|月份|年份|季度|时间|周期)",
+    re.IGNORECASE,
+)
+DATE_VAL_PATTERN = re.compile(r"^\d{4}[-/]\d{1,2}([-/]\d{1,2})?(\s+\d{2}:\d{2}(:\d{2})?)?$")
+
+DISCRETE_CATEGORY_PATTERNS = re.compile(
+    r"(score|star|rating|level|tier|grade|items_per_order|quintile|decile|bucket|bin|评分|星级|等级|档位|分位|分桶)",
+    re.IGNORECASE,
+)
+
+RANK_COL_PATTERNS = re.compile(r"(^|_)(rank|rn|row_num|rownum|idx)(_|$)|(排名|名次|序号)", re.IGNORECASE)
+
+NON_ADDITIVE_PATTERNS = re.compile(
+    r"(rate|pct|percent|ratio|yoy|mom|qoq|share|margin|roi|avg|mean|aov|asp|arpu|score|rating|price|unit_price|rank|"
+    r"占比|比重|比例|增长率|增速|环比|同比|率|均值|平均|客单价|单价|评分|毛利率|排名|名次|得分)",
+    re.IGNORECASE,
+)
 
 
 def _is_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
+def is_rank_column(col_name: str) -> bool:
+    return bool(RANK_COL_PATTERNS.search(col_name or ""))
+
+
+def is_non_additive_column(col_name: str) -> bool:
+    return bool(NON_ADDITIVE_PATTERNS.search(col_name or ""))
+
+
 def infer_column_type(col_name: str, values: List[Any]) -> str:
     non_null = [v for v in values if v is not None and v != ""]
     if not non_null:
         return "category"
+
+    cname_lower = (col_name or "").lower()
+
     if all(_is_number(v) for v in non_null):
-        if TIME_COL_PATTERNS.search(col_name) and all(1900 <= v <= 2100 for v in non_null):
-            return "datetime"
+        nums = [float(v) for v in non_null]
+        all_int = all(float(n).is_integer() for n in nums)
+
+        # 1. 识别整数型时间/周期列（如 year=2018, month=1..12, quarter=1..4, week=1..53, day=1..31）
+        if all_int and TIME_COL_PATTERNS.search(col_name):
+            mn, mx = min(nums), max(nums)
+            if (1900 <= mn and mx <= 2100) or (
+                any(k in cname_lower for k in ("month", "月")) and 1 <= mn and mx <= 12
+            ) or (
+                any(k in cname_lower for k in ("quarter", "季")) and 1 <= mn and mx <= 4
+            ) or (
+                any(k in cname_lower for k in ("week", "周")) and 0 <= mn and mx <= 53
+            ) or (
+                any(k in cname_lower for k in ("day", "日")) and 1 <= mn and mx <= 31
+            ) or (
+                any(k in cname_lower for k in ("hour", "时")) and 0 <= mn and mx <= 23
+            ):
+                return "datetime"
+
+        # 2. 识别离散小整数枚举维度（如 1~5 评分、每单件数档位），避免误画散点图
+        distinct_vals = set(nums)
+        if (
+            all_int
+            and len(distinct_vals) <= 12
+            and len(non_null) <= 20
+            and DISCRETE_CATEGORY_PATTERNS.search(col_name)
+            and min(nums) >= 0
+            and max(nums) <= 50
+        ):
+            return "category"
+
         return "numeric"
-    if TIME_COL_PATTERNS.search(col_name) or all(isinstance(v, str) and DATE_VAL_PATTERN.match(v.strip()) for v in non_null[:10]):
+
+    if TIME_COL_PATTERNS.search(col_name) or all(
+        isinstance(v, str) and DATE_VAL_PATTERN.match(v.strip()) for v in non_null[:10]
+    ):
         return "datetime"
+
     return "category"
 
 
-def compress_query_result(columns: List[str], rows: List[Dict[str, Any]], max_sample_rows: int = 10) -> Dict[str, Any]:
+def compress_query_result(
+    columns: List[str],
+    rows: List[Dict[str, Any]],
+    max_sample_rows: int = 20,
+) -> Dict[str, Any]:
     """
     查询结果摘要压缩器：
-    - 统计行列规模与列语义类型
-    - 对数值列计算 sum / avg / min / max / median 以及极值对应的主维度标签
-    - 对分类/时间列统计基数与 Top 分布
-    - 对超长结果集采样（头+尾）并计算压缩率，供 LLM 解读与前端展示
+    - 准确识别时间周期列、离散分类列与数值指标列
+    - 区分可加列与非可加列（排名/增长率/占比/评分/均值等严禁计算 SUM）
+    - 小结果集（<=20行）全量保留样本给 LLM，避免截断遗漏排名项
     """
     row_count = len(rows)
     col_count = len(columns)
@@ -57,10 +120,13 @@ def compress_query_result(columns: List[str], rows: List[Dict[str, Any]], max_sa
         ctype = infer_column_type(col, vals)
         non_null = [v for v in vals if v is not None and v != ""]
         null_rate = round((row_count - len(non_null)) / row_count * 100, 1)
+        additive = (ctype == "numeric") and (not is_non_additive_column(col))
 
         profile: Dict[str, Any] = {
             "name": col,
             "semantic_type": ctype,
+            "is_additive": additive,
+            "is_rank": is_rank_column(col),
             "null_rate": null_rate,
             "distinct_count": len(set(str(v) for v in non_null)),
         }
@@ -70,25 +136,25 @@ def compress_query_result(columns: List[str], rows: List[Dict[str, Any]], max_sa
 
         if ctype == "numeric" and non_null:
             nums = [float(v) for v in non_null]
-            profile.update(
-                {
-                    "sum": round(sum(nums), 2),
-                    "avg": round(sum(nums) / len(nums), 2),
-                    "min": round(min(nums), 2),
-                    "max": round(max(nums), 2),
-                    "median": round(statistics.median(nums), 2),
-                }
-            )
+            stats_dict: Dict[str, Any] = {
+                "avg": round(sum(nums) / len(nums), 2),
+                "min": round(min(nums), 2),
+                "max": round(max(nums), 2),
+                "median": round(statistics.median(nums), 2),
+            }
+            if additive:
+                stats_dict["sum"] = round(sum(nums), 2)
+            profile.update(stats_dict)
         elif non_null:
             top_items = Counter(str(v) for v in non_null).most_common(5)
             profile["top_values"] = [{"value": k, "count": v} for k, v in top_items]
 
         col_profiles.append(profile)
 
-    # 提取关键数值列的高光极值
+    # 提取关键数值列的高光极值（跳过排名/序号列，非可加列不附带 sum）
     numeric_highlights: List[Dict[str, Any]] = []
     for p in col_profiles:
-        if p["semantic_type"] != "numeric":
+        if p["semantic_type"] != "numeric" or p.get("is_rank"):
             continue
         col = p["name"]
         valid_rows = [r for r in rows if _is_number(r.get(col))]
@@ -96,39 +162,50 @@ def compress_query_result(columns: List[str], rows: List[Dict[str, Any]], max_sa
             continue
         max_row = max(valid_rows, key=lambda r: float(r[col]))
         min_row = min(valid_rows, key=lambda r: float(r[col]))
-        numeric_highlights.append(
-            {
-                "column": col,
-                "sum": p["sum"],
-                "avg": p["avg"],
-                "max": p["max"],
-                "max_label": str(max_row.get(label_col)) if label_col else f"第{rows.index(max_row)+1}行",
-                "min": p["min"],
-                "min_label": str(min_row.get(label_col)) if label_col else f"第{rows.index(min_row)+1}行",
-            }
-        )
+        highlight: Dict[str, Any] = {
+            "column": col,
+            "is_additive": p["is_additive"],
+            "avg": p["avg"],
+            "max": p["max"],
+            "max_label": str(max_row.get(label_col)) if label_col else f"第{rows.index(max_row)+1}行",
+            "min": p["min"],
+            "min_label": str(min_row.get(label_col)) if label_col else f"第{rows.index(min_row)+1}行",
+        }
+        if p["is_additive"]:
+            highlight["sum"] = p["sum"]
+        numeric_highlights.append(highlight)
 
-    # 采样压缩：小表全留，大表取前6 + 后4
+    # 采样压缩：<=20行全量保留，大表取前14 + 后6
     if row_count <= max_sample_rows:
         sample_rows = rows
     else:
-        head_n = max_sample_rows - 4
-        sample_rows = rows[:head_n] + rows[-4:]
+        head_n = max(max_sample_rows - 6, 1)
+        sample_rows = rows[:head_n] + rows[-6:]
 
-    # 生成紧凑自然语言摘要供下游 LLM 使用
+    # 生成紧凑自然语言摘要供下游 LLM 使用（非可加列严禁写“合计”）
     lines = [f"共 {row_count} 行 × {col_count} 列（字段: {', '.join(columns)}）。"]
-    for h in numeric_highlights[:5]:
-        lines.append(
-            f"- 指标 `{h['column']}`: 合计 {h['sum']:,.2f}，均值 {h['avg']:,.2f}，"
-            f"最高 {h['max']:,.2f}（{h['max_label']}），最低 {h['min']:,.2f}（{h['min_label']}）。"
-        )
+    for h in numeric_highlights[:6]:
+        if h["is_additive"] and "sum" in h:
+            lines.append(
+                f"- 指标 `{h['column']}`: 行合计 {h['sum']:,.2f}，均值 {h['avg']:,.2f}，"
+                f"最高 {h['max']:,.2f}（{h['max_label']}），最低 {h['min']:,.2f}（{h['min_label']}）。"
+            )
+        else:
+            lines.append(
+                f"- 比率/非可加指标 `{h['column']}`（不可直接求和）: "
+                f"最高 {h['max']:,.2f}（{h['max_label']}），最低 {h['min']:,.2f}（{h['min_label']}），简单行均值 {h['avg']:,.2f}。"
+            )
     if row_count > max_sample_rows:
         lines.append(f"已从 {row_count} 行压缩抽取 {len(sample_rows)} 条代表性样本（含首尾区间）。")
 
     compressed_text = "\n".join(lines)
     original_chars = len(json.dumps(rows, ensure_ascii=False))
     compressed_chars = len(compressed_text) + len(json.dumps(sample_rows, ensure_ascii=False))
-    ratio = round(max(0.0, (1 - compressed_chars / max(original_chars, 1)) * 100), 1) if row_count > max_sample_rows else 0.0
+    ratio = (
+        round(max(0.0, (1 - compressed_chars / max(original_chars, 1)) * 100), 1)
+        if row_count > max_sample_rows
+        else 0.0
+    )
 
     return {
         "row_count": row_count,

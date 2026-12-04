@@ -210,10 +210,25 @@ async def upload_dataset_file(
 
     conn = sqlite3.connect(str(db_path))
     table_descriptions = {}
+    index_col_pattern = re.compile(
+        r"(_id$|^id$|date|month|year|category|status|state|region|channel|type|city|seller|customer|product|sku)",
+        re.IGNORECASE,
+    )
     try:
         for tname, df_clean, tdesc in tables_to_import:
             df_clean.to_sql(tname, conn, index=False, if_exists="replace")
             table_descriptions[tname] = tdesc
+            # 大表（>= 5000 行）自动为高频关联/分组列创建索引，显著加速自连接与聚合
+            if len(df_clean) >= 5000:
+                indexed = 0
+                for col in df_clean.columns:
+                    if index_col_pattern.search(col):
+                        idx_name = _sanitize_identifier(f"idx_{tname}_{col}", f"idx_{indexed}")
+                        conn.execute(f'CREATE INDEX IF NOT EXISTS "{idx_name}" ON "{tname}" ("{col}")')
+                        indexed += 1
+                        if indexed >= 6:
+                            break
+        conn.commit()
     finally:
         conn.close()
 

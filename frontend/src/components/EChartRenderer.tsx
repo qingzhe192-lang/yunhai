@@ -71,6 +71,10 @@ export const EChartRenderer: React.FC<Props> = ({
       }
 
       if (activeType === 'horizontal_bar') {
+        const barSeries = chart.dual_axis
+          ? seriesList.filter((s) => (s.yAxisIndex ?? 0) === 0)
+          : seriesList;
+        const displaySeries = barSeries.length > 0 ? barSeries : seriesList;
         return {
           color: PALETTE,
           tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
@@ -81,9 +85,9 @@ export const EChartRenderer: React.FC<Props> = ({
             type: 'category',
             inverse: true,
             data: categories,
-            axisLabel: { width: 120, overflow: 'truncate', fontSize: 11 },
+            axisLabel: { width: 130, overflow: 'truncate', fontSize: 11 },
           },
-          series: seriesList.map((s) => ({
+          series: displaySeries.map((s) => ({
             name: s.name,
             type: 'bar',
             barMaxWidth: 22,
@@ -93,12 +97,20 @@ export const EChartRenderer: React.FC<Props> = ({
         };
       }
 
+      const isDualAxis = Boolean(chart.dual_axis) && (activeType === 'bar' || activeType === 'line');
       const isLine = activeType === 'line' || activeType === 'area';
+
       return {
         color: PALETTE,
         tooltip: { trigger: 'axis' },
         legend: { top: 0, type: 'scroll' },
-        grid: { left: 16, right: 20, top: 40, bottom: 28, containLabel: true },
+        grid: {
+          left: 16,
+          right: isDualAxis ? 24 : 20,
+          top: 44,
+          bottom: 28,
+          containLabel: true,
+        },
         xAxis: {
           type: 'category',
           data: categories,
@@ -106,23 +118,47 @@ export const EChartRenderer: React.FC<Props> = ({
             fontSize: 11,
             rotate: categories.length > 8 ? 24 : 0,
             overflow: 'truncate',
-            width: 90,
+            width: 96,
           },
         },
-        yAxis: {
-          type: 'value',
-          splitLine: { lineStyle: { type: 'dashed', color: '#e2e8f0' } },
-        },
-        series: seriesList.map((s) => ({
-          name: s.name,
-          type: isLine ? 'line' : 'bar',
-          smooth: isLine,
-          symbolSize: 6,
-          barMaxWidth: 32,
-          itemStyle: isLine ? undefined : { borderRadius: [4, 4, 0, 0] },
-          areaStyle: activeType === 'area' ? { opacity: 0.16 } : undefined,
-          data: s.data as any,
-        })),
+        yAxis: isDualAxis
+          ? [
+              {
+                type: 'value',
+                name: chart.y_axis_names?.[0] || '',
+                nameTextStyle: { fontSize: 11, color: '#64748b' },
+                splitLine: { lineStyle: { type: 'dashed', color: '#e2e8f0' } },
+              },
+              {
+                type: 'value',
+                name: chart.y_axis_names?.[1] || '',
+                nameTextStyle: { fontSize: 11, color: '#10b981' },
+                splitLine: { show: false },
+              },
+            ]
+          : {
+              type: 'value',
+              splitLine: { lineStyle: { type: 'dashed', color: '#e2e8f0' } },
+            },
+        series: seriesList.map((s) => {
+          const yIdx = isDualAxis ? s.yAxisIndex ?? 0 : 0;
+          const sType = isDualAxis
+            ? s.seriesType || (yIdx === 1 ? 'line' : isLine ? 'line' : 'bar')
+            : isLine
+              ? 'line'
+              : 'bar';
+          return {
+            name: s.name,
+            type: sType,
+            yAxisIndex: isDualAxis ? yIdx : undefined,
+            smooth: sType === 'line',
+            symbolSize: 7,
+            barMaxWidth: 32,
+            itemStyle: sType === 'bar' ? { borderRadius: [4, 4, 0, 0] } : undefined,
+            areaStyle: activeType === 'area' && sType === 'line' ? { opacity: 0.16 } : undefined,
+            data: s.data as any,
+          };
+        }),
       };
     };
 
@@ -138,15 +174,19 @@ export const EChartRenderer: React.FC<Props> = ({
 
   if (activeType === 'kpi' && chart.kpis) {
     return (
-      <div className="grid grid-cols-2 md:grid-cols-3 gap-3 py-2">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 py-2">
         {chart.kpis.map((kpi) => (
           <div
             key={kpi.label}
-            className="rounded-xl border border-indigo-100 bg-gradient-to-br from-indigo-50/70 to-white p-4"
+            className="rounded-xl border border-indigo-100 bg-gradient-to-br from-indigo-50/70 to-white p-3.5"
           >
-            <div className="text-xs font-medium text-slate-500 truncate">{kpi.label}</div>
-            <div className="mt-1.5 text-2xl font-bold text-indigo-700">
-              {typeof kpi.value === 'number' ? kpi.value.toLocaleString() : String(kpi.value ?? '-')}
+            <div className="text-xs font-medium text-slate-500 truncate" title={kpi.label}>
+              {kpi.label}
+            </div>
+            <div className="mt-1.5 text-xl font-bold text-indigo-700 break-all">
+              {typeof kpi.value === 'number'
+                ? kpi.value.toLocaleString(undefined, { maximumFractionDigits: 2 })
+                : String(kpi.value ?? '-')}
             </div>
           </div>
         ))}

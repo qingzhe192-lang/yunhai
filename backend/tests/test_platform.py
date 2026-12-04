@@ -6,6 +6,8 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.routers.datasets import MAX_UPLOAD_BYTES
+from app.services.chart_recommender import recommend_chart
+from app.services.result_compressor import compress_query_result
 from app.services.sql_guard import validate_and_secure_sql
 
 
@@ -258,3 +260,96 @@ def test_full_backend_workflow(client: TestClient):
     # 清理 Excel 测试数据集
     del_excel = client.delete(f"/api/datasets/{excel_ds['id']}", headers=headers)
     assert del_excel.status_code == 200
+
+    # 12. 验证入口写操作拦截与缺字段拒答双闸门 + 纯总结免重查
+    write_resp = client.post(
+        "/api/analysis/run",
+        headers=headers,
+        json={"dataset_id": ecom_id, "query": "直接 DELETE 脏数据再重新统计总订单数"},
+    )
+    assert write_resp.status_code == 200
+    w_turn = write_resp.json()
+    assert w_turn["status"] == "refused_write_operation"
+    assert w_turn["steps"] == []
+
+    missing_roi = client.post(
+        "/api/analysis/run",
+        headers=headers,
+        json={"dataset_id": ecom_id, "query": "计算各品类的广告投放 ROI，列出排名前 5 的品类"},
+    )
+    assert missing_roi.status_code == 200
+    m1 = missing_roi.json()
+    assert m1["status"] == "refused_missing_fields"
+    assert len(m1["intent"]["missing_fields"]) >= 1
+    assert m1["steps"] == []
+
+    missing_pay = client.post(
+        "/api/analysis/run",
+        headers=headers,
+        json={"dataset_id": ecom_id, "query": "对比信用卡支付和货到付款（Boleto）两种支付方式的客单价差异"},
+    )
+    assert missing_pay.status_code == 200
+    m2 = missing_pay.json()
+    assert m2["status"] == "refused_missing_fields"
+    assert m2["steps"] == []
+
+    # 在已有 2 轮历史的 session_id 中发起纯复盘总结，应免重跑 SQL
+    sum_resp = client.post(
+        "/api/analysis/run",
+        headers=headers,
+        json={
+            "dataset_id": ecom_id,
+            "session_id": session_id,
+            "query": "综合前三步生成 300 字以内结构化复盘与优化建议",
+        },
+    )
+    assert sum_resp.status_code == 200
+    assert sum_resp.json()["status"] == "summary_completed"
+    assert sum_resp.json()["steps"] == []
+
+
+def test_chart_and_compression_upgrades():
+    # 1. 数值型 month (1..6) + 销售额 + YoY 增长率 -> 双 Y 轴且不求增长率 SUM
+    yoy_cols = ["month", "sales_2017", "sales_2018", "yoy_rate_pct"]
+    yoy_rows = [
+        {"month": 1, "sales_2017": 111798.36, "sales_2018": 924645.0, "yoy_rate_pct": 727.06},
+        {"month": 2, "sales_2017": 234223.4, "sales_2018": 826437.13, "yoy_rate_pct": 252.84},
+        {"month": 3, "sales_2017": 359198.85, "sales_2018": 953356.25, "yoy_rate_pct": 165.41},
+        {"month": 4, "sales_2017": 340669.68, "sales_2018": 973534.09, "yoy_rate_pct": 185.77},
+        {"month": 5, "sales_2017": 489338.25, "sales_2018": 977544.69, "yoy_rate_pct": 99.77},
+        {"month": 6, "sales_2017": 421923.37, "sales_2018": 856077.86, "yoy_rate_pct": 102.9},
+    ]
+    comp = compress_query_result(yoy_cols, yoy_rows)
+    month_prof = next(p for p in comp["column_profiles"] if p["name"] == "month")
+    assert month_prof["semantic_type"] == "datetime"
+    yoy_prof = next(p for p in comp["column_profiles"] if p["name"] == "yoy_rate_pct")
+    assert yoy_prof["is_additive"] is False
+    assert "sum" not in yoy_prof
+
+    chart = recommend_chart(yoy_cols, yoy_rows, comp, intent_type="trend", step_title="计算2018H1各月销售额同比增长率")
+    assert chart["recommended_type"] != "scatter"
+    assert chart["dual_axis"] is True
+    assert "yoy_rate_pct" in chart["y_fields"]
+
+    # 2. 离散 1~5 评分 -> 柱状图而非散点图
+    score_cols = ["review_score", "order_cnt"]
+    score_rows = [{"review_score": i, "order_cnt": i * 1000} for i in range(1, 6)]
+    score_comp = compress_query_result(score_cols, score_rows)
+    assert score_comp["column_profiles"][0]["semantic_type"] == "category"
+    score_chart = recommend_chart(score_cols, score_rows, score_comp, intent_type="comparison", step_title="评分分布")
+    assert score_chart["recommended_type"] == "bar"
+
+    # 3. 单行 10 列 KPI -> 完整保留 10 张指标卡不截断为 6
+    kpi_cols = [f"metric_{i}" for i in range(1, 11)]
+    kpi_rows = [{c: i * 10 for i, c in enumerate(kpi_cols, 1)}]
+    kpi_comp = compress_query_result(kpi_cols, kpi_rows)
+    kpi_chart = recommend_chart(kpi_cols, kpi_rows, kpi_comp, intent_type="comparison", step_title="全量KPI")
+    assert kpi_chart["recommended_type"] == "kpi"
+    assert len(kpi_chart["kpis"]) == 10
+
+    # 4. 60 类目高基数 -> 图表自动聚焦 Top 15
+    many_cols = ["category", "sales"]
+    many_rows = [{"category": f"cat_{i}", "sales": 10000 - i * 100} for i in range(60)]
+    many_comp = compress_query_result(many_cols, many_rows)
+    many_chart = recommend_chart(many_cols, many_rows, many_comp, intent_type="ranking", step_title="品类排行")
+    assert len(many_chart["categories"]) == 15

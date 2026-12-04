@@ -133,9 +133,11 @@ async def repair_sql_with_context(
     """
     if llm_client.is_configured:
         system_prompt = (
-            "你是一位资深 SQLite SQL 排错专家。请根据报错信息和真实表结构，修复失败的 SELECT 查询。"
-            "必须只返回 JSON：{\"fixed_sql\": \"...\", \"reason\": \"一句话说明修复原因\"}。"
-            "严格要求：仅输出单条只读 SELECT 语句，严禁使用表结构中不存在的列名或表名。"
+            "你是一位资深 SQLite SQL 排错与性能优化专家。请根据报错信息和真实表结构，修复失败或超时的 SELECT 查询。"
+            "必须只返回 JSON：{\"fixed_sql\": \"...\", \"reason\": \"一句话说明修复或优化原因\"}。"
+            "严格要求：\n"
+            "1. 仅输出单条只读 SELECT 语句，严禁使用表结构中不存在的列名或表名。\n"
+            "2. 若报错为查询超时，请优化 SQLite 执行计划：先用 GROUP BY 去重或筛选小规模中间集（如先用 HAVING COUNT(DISTINCT ...) >= 2 筛出多品类订单）再自连接；避免冗余的 COUNT(DISTINCT) 或重复全表扫描子查询。"
         )
         user_prompt = (
             f"分析目标：{step_goal}\n"
@@ -173,7 +175,8 @@ async def repair_sql_with_context(
     }
 
 
-def _execute_readonly_sqlite(db_path: Path, safe_sql: str, query_timeout_sec: float = 5.0) -> Dict[str, Any]:
+def _execute_readonly_sqlite(db_path: Path, safe_sql: str, query_timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+    query_timeout_sec = query_timeout_sec if query_timeout_sec is not None else settings.SQL_QUERY_TIMEOUT_SECONDS
     t0 = time.perf_counter()
     deadline = t0 + query_timeout_sec
     db_uri = f"file:{db_path.as_posix()}?mode=ro"

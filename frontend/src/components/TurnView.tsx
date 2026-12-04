@@ -416,8 +416,47 @@ export const TurnView: React.FC<Props> = ({ turn, onSelectFollowup }) => {
 
       {/* Agent 响应主体 */}
       <div className="space-y-3.5">
-        {/* 1. 分析意图识别 & Agent 分析计划 */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        {/* 写操作安全拦截红卡 / 缺字段拒答橙卡 */}
+        {turn.status === 'refused_write_operation' && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50/80 p-4 shadow-sm space-y-2">
+            <div className="flex items-center gap-2 text-sm font-bold text-rose-800">
+              <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              安全策略拦截 · 本平台仅支持只读数据分析
+            </div>
+            <p className="text-xs text-rose-700 leading-relaxed">
+              {turn.intent?.refusal_reason || '已拒绝删除、修改或覆盖源数据的写操作请求，未执行任何 SQL。'}
+            </p>
+          </div>
+        )}
+
+        {turn.status === 'refused_missing_fields' && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50/80 p-4 shadow-sm space-y-2.5">
+            <div className="flex items-center gap-2 text-sm font-bold text-amber-900">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              数据字段缺失 · 已拒绝直接计算（不伪造代理指标）
+            </div>
+            <p className="text-xs text-amber-800 leading-relaxed">
+              {turn.intent?.refusal_reason}
+            </p>
+            {turn.intent?.missing_fields && turn.intent.missing_fields.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                <span className="text-[11px] font-semibold text-amber-900">缺失字段：</span>
+                {turn.intent.missing_fields.map((mf) => (
+                  <span
+                    key={mf}
+                    className="px-2 py-0.5 rounded bg-white border border-amber-300 text-amber-800 text-[11px] font-medium"
+                  >
+                    {mf}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 1. 分析意图识别 & Agent 分析计划（拒答或纯总结时若无计划则单列展示意图） */}
+        {turn.status !== 'refused_write_operation' && turn.status !== 'refused_missing_fields' && (
+        <div className={`grid grid-cols-1 ${turn.plan?.length ? 'lg:grid-cols-2' : ''} gap-3`}>
           {/* 意图识别卡片 */}
           <div className="rounded-xl border border-indigo-100 bg-gradient-to-br from-indigo-50/60 via-white to-white p-4 shadow-sm">
             <div className="flex items-center justify-between mb-2">
@@ -452,6 +491,7 @@ export const TurnView: React.FC<Props> = ({ turn, onSelectFollowup }) => {
           </div>
 
           {/* Agent 分析计划卡片 */}
+          {turn.plan && turn.plan.length > 0 && (
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
             <div className="flex items-center justify-between mb-2.5">
               <div className="flex items-center gap-2 text-xs font-bold text-slate-700 uppercase tracking-wide">
@@ -484,7 +524,9 @@ export const TurnView: React.FC<Props> = ({ turn, onSelectFollowup }) => {
               ))}
             </div>
           </div>
+          )}
         </div>
+        )}
 
         {/* 2. 分步 SQL 生成、安全校验、执行、图表与结果表格 */}
         {(turn.steps || []).map((step) => (

@@ -52,6 +52,10 @@ export interface IntentInfo {
   dimensions: string[];
   time_range: string;
   filters: string[];
+  is_write_request?: boolean;
+  is_feasible?: boolean;
+  missing_fields?: string[];
+  refusal_reason?: string;
   engine?: string;
 }
 
@@ -99,9 +103,16 @@ export interface ChartConfig {
   alternatives: string[];
   x_field: string | null;
   y_fields: string[];
+  dual_axis?: boolean;
+  y_axis_names?: string[];
   kpis?: Array<{ label: string; value: unknown }>;
   categories: string[];
-  series: Array<{ name: string; data: unknown[] }>;
+  series: Array<{
+    name: string;
+    data: unknown[];
+    yAxisIndex?: number;
+    seriesType?: 'bar' | 'line';
+  }>;
 }
 
 export interface ResultSummary {

@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     SQL_DEFAULT_LIMIT: int = 200
     SQL_MAX_LIMIT: int = 1000
     SQL_MAX_RETRIES: int = 3
+    SQL_QUERY_TIMEOUT_SECONDS: float = 15.0
 
 
 settings = Settings()

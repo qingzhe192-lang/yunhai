@@ -58,11 +58,20 @@ def _prepare_session_and_history(
     history = []
     for t in session_obj.turns:
         insight = json.loads(t.overall_insight_json or "{}")
+        steps_list = json.loads(t.steps_json or "[]")
+        sql_briefs = [
+            f"步骤{s.get('step_id')}({s.get('title')}): {(s.get('final_sql') or '').replace(chr(10), ' ')[:240]}"
+            for s in steps_list[:2]
+            if s.get("execution_success")
+        ]
         history.append(
             {
                 "turn_index": t.turn_index,
                 "user_query": t.user_query,
+                "status": t.status,
                 "headline": insight.get("headline", ""),
+                "key_findings": insight.get("key_findings", [])[:4],
+                "sql_briefs": sql_briefs,
             }
         )
     return dataset, session_obj, history

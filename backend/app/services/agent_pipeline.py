@@ -14,6 +14,68 @@ from app.services.sql_guard import clean_sql_text
 
 EventEmitter = Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]]
 
+WRITE_OP_PATTERNS = re.compile(
+    r"(\b(delete|drop|truncate|update|insert|alter)\b|"
+    r"(直接|帮我|请)?(删除|删掉|清空|移除|清除|修改|更新|篡改|覆盖|写入).{0,12}(脏数据|数据|记录|订单|行|表|字段))",
+    re.IGNORECASE,
+)
+
+SUMMARY_ONLY_PATTERNS = re.compile(
+    r"(综合|汇总|结合|基于).{0,10}(前|上|以上|上述|几步|前面|历史).{0,12}(生成|输出|写|给|总结|复盘|建议|结论)",
+    re.IGNORECASE,
+)
+
+# 常见外部业务概念 -> 对应数据表中可能存在的字段关键词（若全无匹配则属于缺失核心字段）
+MISSING_FIELD_RULES = [
+    (
+        re.compile(r"(广告投放|投放费用|广告费|广告roi|投放roi|roi)", re.IGNORECASE),
+        ["ad_spend", "ad_cost", "marketing_cost", "campaign_cost", "roi", "广告", "投放"],
+        "广告投放费用 / 营销花费字段（如 ad_spend / marketing_cost）",
+    ),
+    (
+        re.compile(r"(商品毛利|毛利率|毛利额|进货成本|商品成本)", re.IGNORECASE),
+        ["cost", "cost_price", "profit", "gross_profit", "margin", "成本", "毛利", "利润"],
+        "商品成本价或利润字段（如 cost_price / profit）",
+    ),
+    (
+        re.compile(r"(支付方式|信用卡|货到付款|boleto|credit_card|付款方式)", re.IGNORECASE),
+        ["payment_type", "pay_type", "payment_method", "pay_method", "支付方式", "付款方式"],
+        "支付方式字段（如 payment_type / payment_method）",
+    ),
+]
+
+
+def _detect_write_operation_request(query: str) -> bool:
+    q = (query or "").strip()
+    if not q:
+        return False
+    # 避免误拦纯只读过滤词（如“排除小样本”“剔除未评分后统计”）
+    if re.search(r"(排除|剔除|过滤掉).{0,12}(后|再)?(统计|计算|重算|分析|查看)", q) and not re.search(
+        r"(\bdelete\b|\bupdate\b|\bdrop\b|删除|清空|修改源|篡改)", q, re.IGNORECASE
+    ):
+        return False
+    return bool(WRITE_OP_PATTERNS.search(q))
+
+
+def _detect_missing_fields_heuristic(query: str, schema_info: List[Dict[str, Any]]) -> List[str]:
+    all_col_tokens = " ".join(
+        f"{c.get('name', '')} {c.get('description', '')}"
+        for tbl in schema_info
+        for c in tbl.get("columns", [])
+    ).lower()
+    missing: List[str] = []
+    for q_pat, col_keywords, label in MISSING_FIELD_RULES:
+        if q_pat.search(query or ""):
+            if not any(kw in all_col_tokens for kw in col_keywords):
+                missing.append(label)
+    return missing
+
+
+def _detect_summary_only_request(query: str, history_turns: Optional[List[Dict[str, Any]]]) -> bool:
+    if not history_turns:
+        return False
+    return bool(SUMMARY_ONLY_PATTERNS.search(query or ""))
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -531,44 +593,55 @@ def _build_builtin_insight(
     intent: Dict[str, Any],
     step_results: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """根据各步骤真实统计压缩结果，生成数据驱动的精准业务解读。"""
+    """根据各步骤真实统计压缩结果，生成数据驱动的精准业务解读（严禁对非可加列求合计或倍差）。"""
     key_findings: List[str] = []
     recommendations: List[str] = []
 
     for sr in step_results:
+        title = sr.get("title", "分析步骤")
+        if not sr.get("execution_success"):
+            key_findings.append(f"**{title}**：执行失败（原因：{sr.get('error', '查询异常')}），未产出有效数据。")
+            continue
+
         summary = sr.get("result_summary", {})
         highlights = summary.get("numeric_highlights", [])
         rows = sr.get("rows", [])
-        title = sr.get("title", "分析步骤")
 
         if not rows:
             key_findings.append(f"**{title}**：未查询到符合条件的数据记录，建议放宽筛选条件后复查。")
             continue
 
         if highlights:
-            top_h = highlights[0]
-            line = (
-                f"**{title}**（共 {summary.get('row_count', len(rows))} 组）："
-                f"`{top_h['column']}` 累计达 **{top_h['sum']:,.2f}**，均值 **{top_h['avg']:,.2f}**；"
-                f"最高项为 **{top_h['max_label']}**（{top_h['max']:,.2f}），"
-                f"最低项为 **{top_h['min_label']}**（{top_h['min']:,.2f}）。"
-            )
+            # 优先挑可加指标作为主统计句；若全为比率/非可加列，则仅描述极值不求合计
+            additive_h = [h for h in highlights if h.get("is_additive")]
+            top_h = additive_h[0] if additive_h else highlights[0]
+            if top_h.get("is_additive") and "sum" in top_h:
+                line = (
+                    f"**{title}**（共 {summary.get('row_count', len(rows))} 组）："
+                    f"`{top_h['column']}` 行合计 **{top_h['sum']:,.2f}**，均值 **{top_h['avg']:,.2f}**；"
+                    f"最高项为 **{top_h['max_label']}**（{top_h['max']:,.2f}），"
+                    f"最低项为 **{top_h['min_label']}**（{top_h['min']:,.2f}）。"
+                )
+                if top_h["min"] > 0 and top_h["max"] / top_h["min"] >= 1.8:
+                    ratio = round(top_h["max"] / top_h["min"], 1)
+                    recommendations.append(
+                        f"关注「{top_h['max_label']}」与「{top_h['min_label']}」在 `{top_h['column']}` 上高达 **{ratio} 倍** 的差距，建议复盘头部标杆策略并向尾部迁移。"
+                    )
+            else:
+                line = (
+                    f"**{title}**（共 {summary.get('row_count', len(rows))} 组）："
+                    f"`{top_h['column']}` 最高项为 **{top_h['max_label']}**（{top_h['max']:,.2f}），"
+                    f"最低项为 **{top_h['min_label']}**（{top_h['min']:,.2f}）。"
+                )
             key_findings.append(line)
 
-            # 捕捉极值倍差提示
-            if top_h["min"] > 0 and top_h["max"] / top_h["min"] >= 1.8:
-                ratio = round(top_h["max"] / top_h["min"], 1)
-                recommendations.append(
-                    f"关注「{top_h['max_label']}」与「{top_h['min_label']}」在 `{top_h['column']}` 上高达 **{ratio} 倍** 的差距，建议复盘头部标杆策略并向尾部迁移。"
-                )
-
-        # 检查特定异常指标（退货率/流失率/缺货）
+        # 检查特定异常指标（退货率/流失率/缺货/差评率/延迟率）
         for h in highlights:
             cname = h["column"]
-            if any(flag in cname for flag in ["退货率", "流失率", "缺货", "折扣"]):
+            if any(flag in cname for flag in ["退货率", "流失率", "缺货", "折扣", "差评率", "延迟率"]):
                 if h["max"] > h["avg"] * 1.25 and h["max"] > 0:
                     recommendations.append(
-                        f"风险预警：`{cname}` 在 **{h['max_label']}** 达到峰值 **{h['max']:,.2f}**（显著高于均值 {h['avg']:,.2f}），建议优先介入排查专项原因。"
+                        f"风险预警：`{cname}` 在 **{h['max_label']}** 达到峰值 **{h['max']:,.2f}**（显著高于分组均值 {h['avg']:,.2f}），建议优先介入排查专项原因。"
                     )
 
     if not recommendations:
@@ -652,9 +725,16 @@ async def run_agent_analysis(
     history_context = ""
     if history_turns:
         snippets = []
-        for ht in history_turns[-3:]:
-            snippets.append(f"- 第{ht['turn_index']}轮问：{ht['user_query']} -> 结论：{ht.get('headline', '')}")
-        history_context = "\n历史分析上下文（多轮会话记忆）：\n" + "\n".join(snippets)
+        for ht in history_turns[-4:]:
+            findings_txt = "；".join(ht.get("key_findings", [])[:2])
+            sql_txt = " | ".join(ht.get("sql_briefs", [])[:1])
+            line = f"- 第{ht['turn_index']}轮问：{ht['user_query']}\n  结论：{ht.get('headline', '')}"
+            if findings_txt:
+                line += f"\n  要点：{findings_txt}"
+            if sql_txt:
+                line += f"\n  已用SQL口径：{sql_txt}"
+            snippets.append(line)
+        history_context = "\n历史分析上下文（多轮会话记忆，请保持口径与过滤条件一致）：\n" + "\n".join(snippets)
 
     async def record_trace(
         stage: str,
@@ -678,33 +758,192 @@ async def run_agent_analysis(
         if emit:
             await emit("trace", item)
 
-    # ================= Step 1: 分析意图识别 =================
+    # ================= Step 0: 写操作安全硬拦截（只读沙箱入口闸门） =================
+    if _detect_write_operation_request(query):
+        refusal_reason = (
+            "本平台为只读数据分析环境，严禁对源数据执行删除（DELETE）、修改（UPDATE）、清空（DROP/TRUNCATE）或任何数据写入操作。"
+            "为保障源数据安全，系统已直接拒绝本次写操作请求，未执行任何 SQL。"
+        )
+        intent = {
+            "intent_type": "refused_write",
+            "intent_label": "写操作拦截（仅支持只读）",
+            "confidence": 1.0,
+            "rewritten_goal": f"检测到数据变更/删除请求：「{query}」，平台已按只读安全策略直接拒绝。",
+            "metrics": [],
+            "dimensions": [],
+            "time_range": "",
+            "filters": [],
+            "is_write_request": True,
+            "is_feasible": False,
+            "missing_fields": [],
+            "refusal_reason": refusal_reason,
+            "engine": llm_client.engine_label,
+        }
+        await record_trace(
+            "security_gate",
+            "只读安全意图拦截",
+            "failed",
+            2,
+            "检测到删除/修改/写入源数据诉求，已在入口直接拒绝执行",
+            {"intent": intent},
+        )
+        if emit:
+            await emit("intent", intent)
+
+        followups = [
+            "仅只读统计并预览可能存在缺失或异常的脏数据行数与样例（不修改源数据）",
+            "按过滤条件剔除异常记录后，重新只读统计核心指标对比差异（不修改原表）",
+        ]
+        overall_insight = {
+            "headline": "安全策略拦截：本平台仅支持只读数据分析，已拒绝执行删除/修改源数据的操作。",
+            "key_findings": [refusal_reason],
+            "recommendations": [
+                "若您希望排查脏数据规模，可点击下方推荐追问进行**只读筛查与预览**，确认口径后再在源数据库或 ETL 管道中规范清洗。"
+            ],
+            "confidence_note": "由平台入口只读安全闸门直接拦截。",
+        }
+        if emit:
+            await emit("insight", overall_insight)
+            await emit("followups", {"followups": followups})
+        return {
+            "intent": intent,
+            "plan": [],
+            "steps": [],
+            "overall_insight": overall_insight,
+            "followups": followups,
+            "trace": trace,
+            "duration_ms": int((time.perf_counter() - pipeline_start) * 1000),
+            "status": "refused_write_operation",
+        }
+
+    # ================= Step 1: 分析意图识别 + 可行性/安全预审 =================
     t0 = time.perf_counter()
     if emit:
-        await emit("stage", {"stage": "intent_recognition", "status": "running", "title": "正在识别自然语言分析意图..."})
+        await emit("stage", {"stage": "intent_recognition", "status": "running", "title": "正在识别分析意图并校验数据字段可行性..."})
 
+    heuristic_missing = _detect_missing_fields_heuristic(query, schema_info)
     intent: Optional[Dict[str, Any]] = None
     if llm_client.is_configured:
         intent = await llm_client.chat_json(
             system_prompt=(
-                "你是智能数据分析意图识别专家。请结合数据集 Schema 与历史上下文，解析用户分析需求的意图。"
-                "必须返回 JSON，格式为：\n"
-                "{\"intent_type\": \"trend|comparison|ranking|composition|diagnostic|correlation|detail\", "
+                "你是智能数据分析意图识别与可行性审查专家。请严格对照给定数据集 Schema 与历史上下文，解析用户问题并做两项预审：\n"
+                "1. 安全预审：如果用户要求删除、修改、清空、覆盖源数据（写操作），必须设置 is_write_request=true, is_feasible=false。\n"
+                "2. 字段可行性预审：严格核对 Schema 真实字段！如果用户要求计算的核心指标或分组维度在 Schema 中**根本不存在**（例如要求计算商品毛利率/进货成本、广告投放ROI/营销费用、支付方式/信用卡/Boleto 等，但表里没有任何对应字段），**必须设置 is_feasible=false**，在 missing_fields 中列出缺失字段，在 refusal_reason 中明确拒答原因，**严禁私自用运费等无关字段造代理指标或硬凑全量基线**！并在 suggested_alternatives 中给出 2~3 个仅基于现有真实字段的替代追问。\n"
+                "3. 总结识别：如果用户仅要求综合前几轮历史分析结果做总结/复盘/建议（无需新查数），设置 is_summary_only=true。\n"
+                "必须返回 JSON：\n"
+                "{\"intent_type\": \"trend|comparison|ranking|composition|diagnostic|correlation|detail|summary\", "
                 "\"intent_label\": \"中文意图标签\", \"confidence\": 0.95, "
                 "\"rewritten_goal\": \"精准改写后的分析目标\", "
                 "\"metrics\": [\"指标1\"], \"dimensions\": [\"维度1\"], "
-                "\"time_range\": \"时间范围\", \"filters\": [\"过滤条件\"]}"
+                "\"time_range\": \"时间范围\", \"filters\": [\"过滤条件\"], "
+                "\"is_write_request\": false, \"is_feasible\": true, \"is_summary_only\": false, "
+                "\"missing_fields\": [], \"refusal_reason\": \"\", \"suggested_alternatives\": []}"
             ),
             user_prompt=f"数据集：{dataset.name}\nSchema：\n{schema_text}{history_context}\n\n当前用户问题：{query}",
         )
     if not intent or "intent_type" not in intent:
         intent = _detect_intent_heuristic(query, schema_info)
+        intent["is_write_request"] = False
+        intent["is_feasible"] = len(heuristic_missing) == 0
+        intent["is_summary_only"] = _detect_summary_only_request(query, history_turns)
+        intent["missing_fields"] = heuristic_missing
+        intent["refusal_reason"] = (
+            f"当前数据集「{dataset.name}」缺少回答该问题所必需的核心字段：{', '.join(heuristic_missing)}。"
+            "为避免私自篡改业务口径或伪造代理指标，系统已拒绝直接计算。"
+            if heuristic_missing
+            else ""
+        )
+        intent["suggested_alternatives"] = []
+
+    # 兜底合并规则检出的缺失字段（防止 LLM 强行放行造代理指标）
+    if heuristic_missing and intent.get("is_feasible", True):
+        intent["is_feasible"] = False
+        intent["missing_fields"] = list(dict.fromkeys((intent.get("missing_fields") or []) + heuristic_missing))
+        intent["refusal_reason"] = (
+            f"当前数据集「{dataset.name}」缺少核心字段：{', '.join(intent['missing_fields'])}。"
+            "为保证业务口径严谨，系统拒绝使用运费等无关字段构造代理指标。"
+        )
 
     intent["engine"] = llm_client.engine_label
     dt = int((time.perf_counter() - t0) * 1000)
+
+    # 若 LLM 识别出写操作，同样在入口拦截
+    if intent.get("is_write_request"):
+        refusal_reason = intent.get("refusal_reason") or "本平台仅支持只读数据分析，已拒绝执行数据删除或修改操作。"
+        await record_trace("security_gate", "只读安全意图拦截", "failed", dt, refusal_reason, {"intent": intent})
+        if emit:
+            await emit("intent", intent)
+        followups = intent.get("suggested_alternatives") or [
+            "仅只读统计并预览异常/缺失数据记录（不修改源数据）",
+        ]
+        overall_insight = {
+            "headline": "安全策略拦截：本平台仅支持只读数据分析，已拒绝执行数据变更操作。",
+            "key_findings": [refusal_reason],
+            "recommendations": ["如需核查异常数据，请点击下方只读筛查问题。"],
+            "confidence_note": "由只读安全意图闸门直接拦截。",
+        }
+        if emit:
+            await emit("insight", overall_insight)
+            await emit("followups", {"followups": followups})
+        return {
+            "intent": intent,
+            "plan": [],
+            "steps": [],
+            "overall_insight": overall_insight,
+            "followups": followups,
+            "trace": trace,
+            "duration_ms": int((time.perf_counter() - pipeline_start) * 1000),
+            "status": "refused_write_operation",
+        }
+
+    # 若字段可行性校验不通过，直接拒答并给出缺失字段与替代追问
+    if intent.get("is_feasible") is False:
+        missing_list = intent.get("missing_fields") or ["相关核心业务字段"]
+        refusal_reason = intent.get("refusal_reason") or (
+            f"当前数据集缺少关键字段（{', '.join(missing_list)}），无法按真实业务口径完成计算。"
+        )
+        await record_trace(
+            "feasibility_gate",
+            "字段可行性校验（已拒答）",
+            "failed",
+            dt,
+            f"缺失字段：{', '.join(missing_list)}，已停止生成 SQL 避免伪造代理指标",
+            {"intent": intent},
+        )
+        if emit:
+            await emit("intent", intent)
+        alt_followups = [str(x).strip() for x in (intent.get("suggested_alternatives") or []) if str(x).strip()][:4]
+        if not alt_followups:
+            alt_followups = _build_builtin_followups(dataset, query, intent)
+        overall_insight = {
+            "headline": f"无法直接计算：当前数据集缺少核心字段（{'、'.join(missing_list)}），已按严谨口径要求拒答。",
+            "key_findings": [
+                refusal_reason,
+                "系统未擅自用其他字段构造代理指标，以防止误导经营决策。",
+            ],
+            "recommendations": [
+                f"请补充包含「{'、'.join(missing_list)}」的数据表或字段后重新上传分析。",
+                "若希望先基于当前已有字段开展相关分析，可直接点击下方推荐追问。",
+            ],
+            "confidence_note": "由字段可行性校验闸门拦截，未执行伪造口径查询。",
+        }
+        if emit:
+            await emit("insight", overall_insight)
+            await emit("followups", {"followups": alt_followups})
+        return {
+            "intent": intent,
+            "plan": [],
+            "steps": [],
+            "overall_insight": overall_insight,
+            "followups": alt_followups,
+            "trace": trace,
+            "duration_ms": int((time.perf_counter() - pipeline_start) * 1000),
+            "status": "refused_missing_fields",
+        }
+
     await record_trace(
         "intent_recognition",
-        "分析意图识别",
+        "分析意图识别与字段校验",
         "success",
         dt,
         f"识别为【{intent.get('intent_label')}】，核心指标：{', '.join(intent.get('metrics', []))}，维度：{', '.join(intent.get('dimensions', []))}",
@@ -712,6 +951,52 @@ async def run_agent_analysis(
     )
     if emit:
         await emit("intent", intent)
+
+    # ================= Step 1.5: 纯总结/复盘类追问（免重跑 SQL，严格遵守字数约束） =================
+    if (intent.get("is_summary_only") or _detect_summary_only_request(query, history_turns)) and history_turns:
+        t_sum = time.perf_counter()
+        if emit:
+            await emit("stage", {"stage": "ai_insight", "status": "running", "title": "正在综合前序轮次真实结论生成结构化复盘..."})
+
+        overall_insight = None
+        if llm_client.is_configured:
+            sum_resp = await llm_client.chat_json(
+                system_prompt=(
+                    "你是首席数据分析师。用户要求综合前序分析结果做复盘总结，无需重新跑 SQL。"
+                    "必须严格遵守用户的字数限制（如要求 300 字以内，则 headline + key_findings + recommendations 总字数必须严格控制在限制内），"
+                    "严禁编造历史结论中未出现的数字。\n"
+                    "返回 JSON：{\"headline\": \"精炼总览\", \"key_findings\": [\"要点1\", ...], \"recommendations\": [\"建议1\", ...], \"confidence_note\": \"基于历史轮次真实结论汇总\"}"
+                ),
+                user_prompt=f"用户总结要求：{query}\n\n{history_context}",
+            )
+            if sum_resp and sum_resp.get("headline"):
+                overall_insight = sum_resp
+
+        if not overall_insight:
+            recent_headlines = [ht.get("headline", "") for ht in history_turns[-3:] if ht.get("headline")]
+            overall_insight = {
+                "headline": f"基于前 {min(len(history_turns), 3)} 轮分析结果，已完成核心结论汇总。",
+                "key_findings": recent_headlines[:3],
+                "recommendations": ["建议围绕上述核心异常与高贡献维度制定专项改进动作并持续跟踪。"],
+                "confidence_note": "基于当前会话历史分析结果直接汇总，未重复查询数据库。",
+            }
+
+        dt_sum = int((time.perf_counter() - t_sum) * 1000)
+        await record_trace("summary_synthesis", "历史轮次综合复盘", "success", dt_sum, "已直接基于历史真实分析结果生成复盘总结", {})
+        followups = _build_builtin_followups(dataset, query, intent)
+        if emit:
+            await emit("insight", overall_insight)
+            await emit("followups", {"followups": followups})
+        return {
+            "intent": intent,
+            "plan": [],
+            "steps": [],
+            "overall_insight": overall_insight,
+            "followups": followups,
+            "trace": trace,
+            "duration_ms": int((time.perf_counter() - pipeline_start) * 1000),
+            "status": "summary_completed",
+        }
 
     # ================= Step 2: Agent 分析计划生成 & Text-to-SQL =================
     t0 = time.perf_counter()
@@ -723,10 +1008,14 @@ async def run_agent_analysis(
         plan_resp = await llm_client.chat_json(
             system_prompt=(
                 "你是资深 SQLite 数据分析 Agent 规划师。请将用户分析目标拆解为 1~3 个递进式 SQLite 查询步骤，并为每步生成可直接执行的标准 SQLite SELECT 语句。\n"
-                "严格遵守：\n"
+                "严格遵守以下数据口径与性能铁律：\n"
                 "1. 只能使用给定 Schema 中存在的表名和字段名；严禁虚构字段。\n"
-                "2. 仅生成只读 SELECT 或 WITH 查询，结果列别名尽量使用清晰中文或规范英文。\n"
-                "3. 必须返回 JSON：{\"steps\": [{\"step_id\": 1, \"title\": \"步骤标题\", \"goal\": \"本步分析目的\", \"tables\": [\"表名\"], \"sql\": \"SELECT ...\"}]}"
+                "2. 仅生成只读 SELECT 或 WITH 查询，结果列别名清晰规范。\n"
+                "3. 【防宽表重复加权】若表为订单-商品明细宽表（一个 order_id 对应多行商品），计算订单级均值或比率（如平均评分 review_score、平均延迟天数 delay_days、准时率、1星差评率、客单价 AOV）时，**必须先按 order_id 子查询/CTE 去重到订单粒度，再求 AVG 或比率**，严禁在明细行直接 AVG()！\n"
+                "4. 【防多对多重复累加】按品类/商品等维度分组后，严禁对各组 COUNT(DISTINCT order_id) 直接二次 SUM() 当作全平台总订单数分母；全平台分母必须单独用子查询对原表 COUNT(DISTINCT order_id)。\n"
+                "5. 【多轮口径一致性】若当前问题是对上一轮的追问下钻，必须继承上一轮已确立的主指标口径（如 price vs item_total_value）与样本量过滤阈值（如 HAVING COUNT(DISTINCT order_id) >= 50），不得静默变更或丢弃。\n"
+                "6. 【大表性能】对 10 万行以上大表做自连接（如同订单跨品类组合）时，先用 CTE 按 order_id + category 去重，并用 HAVING COUNT(*) >= 2 过滤出多品类订单后再自连接。\n"
+                "7. 必须返回 JSON：{\"steps\": [{\"step_id\": 1, \"title\": \"步骤标题\", \"goal\": \"本步分析目的\", \"tables\": [\"表名\"], \"sql\": \"SELECT ...\"}]}"
             ),
             user_prompt=(
                 f"数据集：{dataset.name}\nSchema：\n{schema_text}{history_context}\n\n"
@@ -897,17 +1186,35 @@ async def run_agent_analysis(
 
     overall_insight: Optional[Dict[str, Any]] = None
     if llm_client.is_configured:
-        compressed_bundle = "\n\n".join(
-            f"【步骤{s['step_id']}：{s['title']}】\n{s['result_summary']['compressed_text']}\n代表样本：{json.dumps(s['result_summary']['sample_rows'][:5], ensure_ascii=False)}"
-            for s in executed_steps
-        )
+        bundle_parts = []
+        for s in executed_steps:
+            if not s["execution_success"]:
+                bundle_parts.append(
+                    f"【步骤{s['step_id']}：{s['title']}】\n"
+                    f"执行状态：失败（{s.get('error', '未知错误')}）\n"
+                    f"说明：本步骤未成功执行，严禁解读为“返回 0 行记录”。"
+                )
+            else:
+                bundle_parts.append(
+                    f"【步骤{s['step_id']}：{s['title']}】\n"
+                    f"执行状态：成功（{len(s['rows'])} 行）\n"
+                    f"执行 SQL（注意其中 WHERE/HAVING 过滤条件）：{s['final_sql']}\n"
+                    f"统计摘要：\n{s['result_summary']['compressed_text']}\n"
+                    f"数据样本（≤20行时为全量）：{json.dumps(s['result_summary']['sample_rows'][:20], ensure_ascii=False)}"
+                )
+        compressed_bundle = "\n\n".join(bundle_parts)
         insight_resp = await llm_client.chat_json(
             system_prompt=(
-                "你是首席商业智能数据分析师。请严格根据查询结果压缩摘要与真实数值输出业务解读，严禁编造数字。\n"
-                "必须返回 JSON：{\"headline\": \"一句话总结核心结论\", \"key_findings\": [\"核心发现1(含具体数据)\", ...], "
-                "\"recommendations\": [\"可落地业务建议1\", ...], \"confidence_note\": \"数据可信度说明\"}"
+                "你是首席商业智能数据分析师。请严格根据真实查询结果与 SQL 口径输出严谨的业务解读，遵守以下防幻觉铁律：\n"
+                "1. 严禁编造或推测未查询出的数字；若某步骤执行状态为【失败】，必须明确指出查询失败/超时，严禁将其误称为“返回 0 条记录”。\n"
+                "2. 严禁对不可加指标（增长率/YoY/MoM/占比/排名/评分/均值）进行求和或引用合计值！\n"
+                "3. 严禁把不同样本量的分组均值直接做简单算术平均当作整体均值（如 (4.29+2.57)/2 是严重错误）。\n"
+                "4. 解读数量差异前必须核对执行 SQL 中的 WHERE/HAVING 过滤条件（如 HAVING COUNT(*)>=100），不得将主动过滤误归因为“数据缺失”。\n"
+                "5. 若数据集未明确标注币种为人民币，严禁臆测单位为“元/万元”，请使用数据集原始币种或直接写数值/货币单位。\n"
+                "6. 必须返回 JSON：{\"headline\": \"一句话总结核心结论\", \"key_findings\": [\"核心发现1(含具体数据)\", ...], "
+                "\"recommendations\": [\"可落地业务建议1\", ...], \"confidence_note\": \"数据可信度与口径说明\"}"
             ),
-            user_prompt=f"用户分析目标：{query}\n数据集：{dataset.name}\n\n查询结果摘要：\n{compressed_bundle}",
+            user_prompt=f"用户分析目标：{query}\n数据集：{dataset.name}\n\n查询结果与SQL明细：\n{compressed_bundle}",
         )
         if insight_resp and insight_resp.get("headline"):
             overall_insight = insight_resp
