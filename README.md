@@ -25,14 +25,23 @@
 
 ## 快速启动
 
+### 方式一：Windows 一键自动安装并启动（推荐）
+从 GitHub 下载 ZIP 解压或 `git clone` 后，**直接双击项目根目录的 `start.bat`**（或在 PowerShell 运行 `.\start.ps1`）：
+- 首次运行会自动检测并创建 `backend\.venv`、安装 Python 依赖与前端 `node_modules`；
+- 自动启动后端（`8000`）和前端（`5173`）服务，并自动打开浏览器 `http://localhost:5173`。
+
+> 前置环境要求：本机已安装 **Python 3.10+** 与 **Node.js 18+**。
+
+### 方式二：手动命令行启动
 ```powershell
-# 1. 启动后端 (默认 http://127.0.0.1:8000)
+# 1. 首次安装后端依赖并启动 (http://127.0.0.1:8000)
 cd backend
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
 .\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
 
-# 2. 启动前端 (默认 http://127.0.0.1:5173)
+# 2. 新开终端安装前端依赖并启动 (http://localhost:5173)
 cd frontend
+npm install
 npm run dev
 ```
-
-或在项目根目录直接运行 `.\start.ps1` 一键启动。
