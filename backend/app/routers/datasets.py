@@ -1,13 +1,17 @@
+import csv
 import io
 import json
 import re
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import List
+from urllib.parse import quote
 
 import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -17,6 +21,7 @@ from app.db.database import get_db
 from app.db.models import AnalysisReport, AnalysisSession, Dataset, User
 from app.db.seed_datasets import inspect_sqlite_schema
 from app.schemas.schemas import DatasetDetailOut, DatasetSummaryOut
+from app.services.dwd_builder import identifier
 
 router = APIRouter(prefix="/api/datasets", tags=["数据集管理"])
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -38,15 +43,12 @@ def _to_summary(ds: Dataset) -> DatasetSummaryOut:
     )
 
 
+def accessible_datasets(db: Session, user: User):
+    return db.query(Dataset).filter(or_(Dataset.is_builtin.is_(True), Dataset.owner_id == user.id))
+
+
 def _get_accessible_dataset(dataset_id: int, user: User, db: Session) -> Dataset:
-    ds = (
-        db.query(Dataset)
-        .filter(
-            Dataset.id == dataset_id,
-            or_(Dataset.is_builtin == True, Dataset.owner_id == user.id),  # noqa: E712
-        )
-        .first()
-    )
+    ds = accessible_datasets(db, user).filter(Dataset.id == dataset_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="数据集不存在或无访问权限")
     return ds
@@ -55,8 +57,7 @@ def _get_accessible_dataset(dataset_id: int, user: User, db: Session) -> Dataset
 @router.get("", response_model=List[DatasetSummaryOut])
 def list_datasets(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     items = (
-        db.query(Dataset)
-        .filter(or_(Dataset.is_builtin == True, Dataset.owner_id == current_user.id))  # noqa: E712
+        accessible_datasets(db, current_user)
         .order_by(Dataset.is_builtin.desc(), Dataset.id.asc())
         .all()
     )
@@ -74,6 +75,7 @@ def get_dataset_detail(
     return DatasetDetailOut(
         **summary.model_dump(),
         schema_info=json.loads(ds.schema_json or "[]"),
+        lineage=json.loads(ds.lineage_json or "{}") or None,
     )
 
 
@@ -91,12 +93,13 @@ def preview_dataset_table(
     if table_name not in allowed_tables:
         raise HTTPException(status_code=400, detail=f"表 {table_name} 不在当前数据集中")
 
-    db_uri = f"file:{Path(ds.db_path).as_posix()}?mode=ro"
+    db_uri = Path(ds.db_path).resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(db_uri, uri=True)
     conn.row_factory = sqlite3.Row
     try:
-        rows = conn.execute(f'SELECT * FROM "{table_name}" LIMIT ?', (limit,)).fetchall()
-        columns = list(rows[0].keys()) if rows else []
+        cursor = conn.execute(f'SELECT * FROM {identifier(table_name)} LIMIT ?', (limit,))
+        columns = [col[0] for col in cursor.description]
+        rows = cursor.fetchall()
         data = [dict(r) for r in rows]
     finally:
         conn.close()
@@ -108,6 +111,37 @@ def preview_dataset_table(
         "rows": data,
         "preview_count": len(data),
     }
+
+
+@router.get("/{dataset_id}/export")
+def export_dwd(
+    dataset_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    ds = _get_accessible_dataset(dataset_id, current_user, db)
+    lineage = json.loads(ds.lineage_json or "{}")
+    if lineage.get("mode") != "dwd":
+        raise HTTPException(status_code=400, detail="此导出入口适用于 DWD 宽表")
+    path = Path(ds.db_path).resolve()
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="数据集文件不存在")
+    table = lineage["table_name"]
+
+    def stream_csv():
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, check_same_thread=False)) as conn:
+            cursor = conn.execute(f"SELECT * FROM {identifier(table)}")
+            buffer = io.StringIO(newline="")
+            writer = csv.writer(buffer)
+            writer.writerow([col[0] for col in cursor.description])
+            yield "\ufeff" + buffer.getvalue()
+            while rows := cursor.fetchmany(1000):
+                buffer.seek(0)
+                buffer.truncate(0)
+                writer.writerows(rows)
+                yield buffer.getvalue()
+
+    filename = quote(ds.name + ".csv", safe="")
+    return StreamingResponse(stream_csv(), media_type="text/csv",
+                             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"})
 
 
 def _sanitize_identifier(raw: str, fallback: str) -> str:

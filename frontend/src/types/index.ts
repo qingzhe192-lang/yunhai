@@ -1,3 +1,5 @@
+import type { ModelingLineage } from './modeling';
+
 export interface User {
   id: number;
   username: string;
@@ -8,6 +10,7 @@ export interface User {
   has_llm_key: boolean;
   llm_base_url: string;
   llm_model: string;
+  auto_clean_dwd: boolean;
   created_at: string;
 }
 
@@ -41,6 +44,7 @@ export interface DatasetSummary {
 
 export interface DatasetDetail extends DatasetSummary {
   schema_info: DatasetTableSchema[];
+  lineage?: ModelingLineage | null;
 }
 
 export interface IntentInfo {

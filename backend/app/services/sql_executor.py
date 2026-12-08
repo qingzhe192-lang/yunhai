@@ -179,7 +179,7 @@ def _execute_readonly_sqlite(db_path: Path, safe_sql: str, query_timeout_sec: Op
     query_timeout_sec = query_timeout_sec if query_timeout_sec is not None else settings.SQL_QUERY_TIMEOUT_SECONDS
     t0 = time.perf_counter()
     deadline = t0 + query_timeout_sec
-    db_uri = f"file:{db_path.as_posix()}?mode=ro"
+    db_uri = db_path.resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(db_uri, uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
 

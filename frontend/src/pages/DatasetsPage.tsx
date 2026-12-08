@@ -2,28 +2,35 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Database,
+  Download,
   FileSpreadsheet,
   KeyRound,
+  GitMerge,
   Layers,
   Table2,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { datasetApi } from '../api/client';
+import { ModelingAudit } from '../components/ModelingAudit';
 import type { DatasetDetail, DatasetSummary } from '../types';
 
 interface Props {
   datasets: DatasetSummary[];
+  initialDatasetId?: number | null;
   onRefresh: () => Promise<void>;
+  onOpenModeling: () => void;
   onSelectForAnalysis: (datasetId: number) => void;
 }
 
 export const DatasetsPage: React.FC<Props> = ({
   datasets,
+  initialDatasetId,
   onRefresh,
+  onOpenModeling,
   onSelectForAnalysis,
 }) => {
-  const [selectedId, setSelectedId] = useState<number | null>(datasets[0]?.id ?? null);
+  const [selectedId, setSelectedId] = useState<number | null>(initialDatasetId ?? datasets[0]?.id ?? null);
   const [detail, setDetail] = useState<DatasetDetail | null>(null);
   const [activeTable, setActiveTable] = useState<string>('');
   const [previewData, setPreviewData] = useState<{
@@ -31,6 +38,7 @@ export const DatasetsPage: React.FC<Props> = ({
     rows: Record<string, unknown>[];
   } | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState('');
 
   // 上传文件状态（支持 CSV / Excel，上限 50MB）
   const [showUpload, setShowUpload] = useState(false);
@@ -49,6 +57,10 @@ export const DatasetsPage: React.FC<Props> = ({
   }, [datasets, selectedId]);
 
   useEffect(() => {
+    setDetail(null);
+    setActiveTable('');
+    setPreviewData(null);
+    setDetailError('');
     if (!selectedId) return;
     let cancelled = false;
     setLoadingDetail(true);
@@ -60,6 +72,9 @@ export const DatasetsPage: React.FC<Props> = ({
         const firstTbl = d.schema_info[0]?.table_name || '';
         setActiveTable(firstTbl);
       })
+      .catch((err: Error) => {
+        if (!cancelled) setDetailError(err.message);
+      })
       .finally(() => {
         if (!cancelled) setLoadingDetail(false);
       });
@@ -69,15 +84,16 @@ export const DatasetsPage: React.FC<Props> = ({
   }, [selectedId]);
 
   useEffect(() => {
-    if (!selectedId || !activeTable) return;
+    setPreviewData(null);
+    if (!selectedId || detail?.id !== selectedId || !activeTable) return;
     let cancelled = false;
     datasetApi.preview(selectedId, activeTable, 12).then((res) => {
       if (!cancelled) setPreviewData({ columns: res.columns, rows: res.rows });
-    });
+    }).catch((err: Error) => { if (!cancelled) setDetailError(err.message); });
     return () => {
       cancelled = true;
     };
-  }, [selectedId, activeTable]);
+  }, [selectedId, activeTable, detail]);
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -125,6 +141,7 @@ export const DatasetsPage: React.FC<Props> = ({
   };
 
   const currentSchema = detail?.schema_info.find((t) => t.table_name === activeTable);
+  const lineage = detail?.lineage?.mode ? detail.lineage : null;
 
   return (
     <div className="h-full overflow-y-auto p-6 space-y-6">
@@ -135,6 +152,10 @@ export const DatasetsPage: React.FC<Props> = ({
             查看内置行业数据集与自定义 CSV / Excel 表结构及样本数据，选择任意数据集一键进入 AI 分析工作台
           </p>
         </div>
+        <div className="flex flex-wrap gap-2">
+        <button onClick={onOpenModeling} className="inline-flex items-center gap-2 rounded-lg border border-indigo-200 bg-white px-4 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-50">
+          <GitMerge className="h-4 w-4" /> 多表关联与 DWD 建模
+        </button>
         <button
           onClick={() => setShowUpload((v) => !v)}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-sm transition"
@@ -142,7 +163,9 @@ export const DatasetsPage: React.FC<Props> = ({
           <Upload className="w-4 h-4" />
           上传 CSV / Excel 创建数据集
         </button>
+        </div>
       </div>
+      {detailError && <div role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-700">{detailError}</div>}
 
       {/* 文件上传表单（支持 CSV / Excel，单文件最大 50MB） */}
       {showUpload && (
@@ -353,6 +376,11 @@ export const DatasetsPage: React.FC<Props> = ({
             <div className="p-8 text-center text-xs text-slate-400">正在加载表结构...</div>
           ) : (
             <div className="p-5 space-y-5">
+              {lineage && <ModelingAudit lineage={lineage} />}
+              {lineage?.mode === 'dwd' && <button
+                onClick={() => { void datasetApi.downloadDwd(detail.id, detail.name).catch((err: Error) => setDetailError(err.message)); }}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+              ><Download className="h-4 w-4" /> 导出 CSV</button>}
               {currentSchema && (
                 <div>
                   <p className="text-xs text-slate-600 mb-3">{currentSchema.description}</p>

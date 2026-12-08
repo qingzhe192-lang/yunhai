@@ -27,6 +27,7 @@ class UserProfileUpdateRequest(BaseModel):
     clear_llm_api_key: bool = False
     llm_base_url: Optional[str] = Field(None, max_length=256)
     llm_model: Optional[str] = Field(None, max_length=100)
+    auto_clean_dwd: Optional[bool] = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -44,6 +45,7 @@ class UserOut(BaseModel):
     has_llm_key: bool
     llm_base_url: str
     llm_model: str
+    auto_clean_dwd: bool = False
     created_at: datetime
 
 
@@ -69,6 +71,7 @@ class DatasetSummaryOut(BaseModel):
 
 class DatasetDetailOut(DatasetSummaryOut):
     schema_info: List[Dict[str, Any]]
+    lineage: Dict[str, Any] | None = None
 
 
 # ---------- Session & Analysis ----------

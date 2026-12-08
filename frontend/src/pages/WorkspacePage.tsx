@@ -374,6 +374,7 @@ export const WorkspacePage: React.FC<Props> = ({
               <Database className="w-4 h-4 text-indigo-600" />
               <span className="text-xs font-semibold text-slate-600">当前数据集:</span>
               <select
+                aria-label="当前数据集"
                 value={selectedDatasetId}
                 disabled={turns.length > 0}
                 onChange={(e) => setSelectedDatasetId(Number(e.target.value))}

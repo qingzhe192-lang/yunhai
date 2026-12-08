@@ -4,14 +4,15 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
-from app.db.database import Base, SessionLocal, engine
+from app.db.database import Base, SessionLocal, engine, ensure_schema_migrations
 from app.db.seed_datasets import seed_initial_data
-from app.routers import analysis, auth, datasets, reports, sessions
+from app.routers import analysis, auth, datasets, modeling, reports, sessions
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations()
     db = SessionLocal()
     try:
         seed_initial_data(db)
@@ -37,6 +38,7 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(datasets.router)
+app.include_router(modeling.router)
 app.include_router(sessions.router)
 app.include_router(analysis.router)
 app.include_router(reports.router)

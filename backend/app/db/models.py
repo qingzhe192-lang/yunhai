@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text, text
 from sqlalchemy.orm import relationship
 
 from app.db.database import Base
@@ -22,6 +22,7 @@ class User(Base):
     llm_api_key = Column(String(256), default="")
     llm_base_url = Column(String(256), default="")
     llm_model = Column(String(100), default="")
+    auto_clean_dwd = Column(Boolean, nullable=False, server_default=text("0"))
     created_at = Column(DateTime, default=utc_now)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
@@ -39,6 +40,7 @@ class Dataset(Base):
     category = Column(String(64), default="业务分析")
     db_path = Column(String(512), nullable=False)
     schema_json = Column(Text, nullable=False, default="[]")
+    lineage_json = Column(Text, nullable=False, server_default=text("'{}'"))
     sample_questions_json = Column(Text, nullable=False, default="[]")
     row_count = Column(Integer, default=0)
     table_count = Column(Integer, default=0)

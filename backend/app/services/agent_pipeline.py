@@ -7,6 +7,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from app.db.models import Dataset
 from app.services.chart_recommender import recommend_chart
+from app.services.dwd_builder import identifier, join_value
 from app.services.llm_client import LLMClient
 from app.services.result_compressor import compress_query_result
 from app.services.sql_executor import execute_sql_with_self_correction
@@ -192,6 +193,33 @@ def _build_builtin_plan_and_sql(
     """
     slug = dataset.slug
     q = query.lower()
+    lineage = json.loads(dataset.lineage_json or "{}")
+
+    if lineage.get("mode") == "union":
+        joins = lineage["joins"]
+        related = [edge for edge in joins if edge["left_table"].lower() in q or edge["right_table"].lower() in q]
+        steps = []
+        for edge in (related or joins)[:3]:
+            left, right = edge["left_table"], edge["right_table"]
+            lk, rk = identifier(edge["left_key"]), identifier(edge["right_key"])
+            left_key, right_key = join_value(f"l.{lk}"), join_value(rk)
+            join_rows = "COALESCE(r.n, 1)" if edge["kind"] == "left" else "COALESCE(r.n, 0)"
+            steps.append({
+                "step_id": len(steps) + 1,
+                "title": f"{left} 与 {right} 的关联概况",
+                "goal": "核对匹配行、未匹配行和按配置关联后的行数",
+                "tables": [left, right],
+                "sql": (
+                    f'WITH right_keys AS (SELECT {right_key} AS k, COUNT(*) AS n '
+                    f'FROM {identifier(right)} GROUP BY 1) '
+                    f'SELECT COUNT(*) AS "左表行数", COUNT(r.n) AS "匹配行数", '
+                    f'COUNT(*) - COUNT(r.n) AS "未匹配行数", '
+                    f'ROUND(100.0 * COUNT(r.n) / NULLIF(COUNT(*), 0), 2) AS "匹配率_pct", '
+                    f'COALESCE(SUM({join_rows}), 0) AS "关联结果行数" '
+                    f'FROM {identifier(left)} l LEFT JOIN right_keys r ON {left_key} = r.k'
+                ),
+            })
+        return steps
 
     if slug == "ecommerce_sales":
         if any(k in q for k in ["趋势", "月", "变化", "走势"]):
@@ -538,6 +566,11 @@ def _build_builtin_plan_and_sql(
         and not c["name"].lower().endswith("_id")
         and c["name"].lower() != "id"
     ]
+    if lineage.get("mode") == "dwd" and (
+        lineage.get("expands_primary")
+        or any(edge["relationship"] in {"N:1", "N:N"} for edge in lineage["joins"])
+    ):
+        num_cols = []
     cat_cols = [c["name"] for c in cols if c["name"] not in num_cols]
 
     agg_exprs = ["COUNT(*) AS 记录数"]
@@ -719,6 +752,19 @@ async def run_agent_analysis(
     pipeline_start = time.perf_counter()
     schema_info = json.loads(dataset.schema_json or "[]")
     schema_text = _schema_to_prompt_text(schema_info)
+    lineage = json.loads(dataset.lineage_json or "{}")
+    if lineage.get("mode") == "union":
+        join_notes = []
+        for edge in lineage["joins"]:
+            join_notes.append(
+                f"- {edge['left_table']}.{edge['left_key']} {edge['kind'].upper()} JOIN "
+                f"{edge['right_table']}.{edge['right_key']}（预检基数 {edge['relationship']}，"
+                f"匹配率 {edge['match_rate']}%）"
+            )
+        schema_text += (
+            "\n\n已配置的关联关系：\n" + "\n".join(join_notes)
+            + "\n按来源业务粒度计算指标，遇到重复匹配时先按关联键去重或聚合，避免重复累加。"
+        )
     db_path = Path(dataset.db_path)
     trace: List[Dict[str, Any]] = []
 

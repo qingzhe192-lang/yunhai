@@ -29,6 +29,7 @@ def _to_user_out(user: User) -> UserOut:
         has_llm_key=has_key,
         llm_base_url=user.llm_base_url or settings.LLM_BASE_URL,
         llm_model=user.llm_model or settings.LLM_MODEL,
+        auto_clean_dwd=bool(user.auto_clean_dwd),
         created_at=user.created_at,
     )
 
@@ -106,6 +107,8 @@ def update_profile(
         current_user.llm_base_url = req.llm_base_url.strip()
     if req.llm_model is not None:
         current_user.llm_model = req.llm_model.strip()
+    if req.auto_clean_dwd is not None:
+        current_user.auto_clean_dwd = req.auto_clean_dwd
 
     db.add(current_user)
     db.commit()

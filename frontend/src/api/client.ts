@@ -8,6 +8,7 @@ import type {
   SessionSummary,
   User,
 } from '../types';
+import type { JoinRule, ModelingConfig, ModelingPreview, ModelingTable, TableSelection } from '../types/modeling';
 
 const TOKEN_KEY = 'datamind_token';
 
@@ -38,7 +39,9 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     let msg = `请求失败 (${resp.status})`;
     try {
       const errData = await resp.json();
-      msg = errData.detail || errData.message || msg;
+      msg = Array.isArray(errData.detail)
+        ? errData.detail.map((item: { msg: string }) => item.msg).join('；')
+        : errData.detail || errData.message || msg;
     } catch {
       // ignore
     }
@@ -94,6 +97,29 @@ export const datasetApi = {
     }),
   remove: (id: number) =>
     request<{ message: string }>(`/api/datasets/${id}`, { method: 'DELETE' }),
+  async downloadDwd(id: number, name: string) {
+    const token = getToken();
+    const resp = await fetch(`/api/datasets/${id}/export`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!resp.ok) throw new Error('导出 DWD 宽表失败');
+    const url = URL.createObjectURL(await resp.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${name}.csv`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+};
+
+export const modelingApi = {
+  tables: () => request<ModelingTable[]>('/api/modeling/tables'),
+  suggest: (config: TableSelection) =>
+    request<{ joins: JoinRule[] }>('/api/modeling/suggest', { method: 'POST', body: JSON.stringify(config) }),
+  preview: (config: ModelingConfig) =>
+    request<ModelingPreview>('/api/modeling/preview', { method: 'POST', body: JSON.stringify(config) }),
+  build: (config: ModelingConfig & { name: string; confirmed: boolean }) =>
+    request<DatasetDetail>('/api/modeling/build', { method: 'POST', body: JSON.stringify(config) }),
 };
 
 export const sessionApi = {
