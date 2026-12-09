@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import time
@@ -9,6 +10,7 @@ from app.db.models import Dataset
 from app.services.chart_recommender import recommend_chart
 from app.services.dwd_builder import identifier, join_value
 from app.services.llm_client import LLMClient
+from app.services.order_analysis import needs_exact_plan, plan_order_analysis, verify_order_keys
 from app.services.result_compressor import compress_query_result
 from app.services.sql_executor import execute_sql_with_self_correction
 from app.services.sql_guard import clean_sql_text
@@ -55,7 +57,12 @@ def _detect_write_operation_request(query: str) -> bool:
         r"(\bdelete\b|\bupdate\b|\bdrop\b|删除|清空|修改源|篡改)", q, re.IGNORECASE
     ):
         return False
-    return bool(WRITE_OP_PATTERNS.search(q))
+    if WRITE_OP_PATTERNS.search(q):
+        return True
+    return bool(re.search(
+        r"(?:把|将|请对).{0,40}(?:源表|原表|订单|记录|数据|字段).{0,20}"
+        r"(?:改成|改为|修改(?:成|为)?|置为|设为|覆盖|写回)", q,
+    ))
 
 
 def _detect_missing_fields_heuristic(query: str, schema_info: List[Dict[str, Any]]) -> List[str]:
@@ -103,7 +110,7 @@ def _detect_intent_heuristic(query: str, schema_info: List[Dict[str, Any]]) -> D
     q = query.strip()
     q_lower = q.lower()
 
-    if any(k in q for k in ["趋势", "变化", "每月", "逐月", "按月", "增长", "走势", "时间"]):
+    if any(k in q for k in ["趋势", "变化", "每月", "逐月", "按月", "增长", "走势", "时间", "同比", "环比"]):
         intent_type = "trend"
         intent_label = "时间趋势分析"
     elif any(k in q for k in ["占比", "比例", "结构", "构成", "份额"]):
@@ -118,7 +125,7 @@ def _detect_intent_heuristic(query: str, schema_info: List[Dict[str, Any]]) -> D
     elif any(k in q for k in ["相关", "关系", "影响", "客单价", "留存与"]):
         intent_type = "correlation"
         intent_label = "多指标对比与关联分析"
-    elif any(k in q for k in ["明细", "列表", "查看前", "样本", "记录"]):
+    elif any(k in q for k in ["明细", "列表", "列出", "查看前", "样本", "记录"]):
         intent_type = "detail"
         intent_label = "数据明细检索"
     else:
@@ -556,7 +563,11 @@ def _build_builtin_plan_and_sql(
         ]
 
     # 通用兜底方案（针对用户上传的任意自定义 CSV 数据集动态构造 SQL）
-    main_tbl = schema_info[0]
+    named_tables = [
+        table for table in schema_info
+        if re.search(rf"(?<![a-z0-9_]){re.escape(table['table_name'].lower())}(?![a-z0-9_])", q)
+    ]
+    main_tbl = named_tables[0] if len(named_tables) == 1 else schema_info[0]
     tname = main_tbl["table_name"]
     cols = main_tbl.get("columns", [])
     num_cols = [
@@ -584,11 +595,23 @@ def _build_builtin_plan_and_sql(
             "title": f"{tname} 核心指标全局汇总",
             "goal": f"统计 {tname} 表的总记录数及核心数值字段的汇总与均值概况",
             "tables": [tname],
-            "sql": f'SELECT {", ".join(agg_exprs)} FROM "{tname}"',
+            "sql": f'SELECT {", ".join(agg_exprs)} FROM {identifier(tname)}',
         }
     ]
 
-    if cat_cols and num_cols:
+    if intent.get("intent_type") == "detail" or not (cat_cols and num_cols):
+        requested_limit = re.search(r"前\s*([0-9]{1,4})\s*(条|行|笔)", q)
+        limit = max(1, min(int(requested_limit[1]), 200)) if requested_limit else 20
+        primary_keys = [identifier(c["name"]) for c in cols if c.get("primary_key")]
+        order_by = f" ORDER BY {', '.join(primary_keys)}" if primary_keys else ""
+        steps_out.append({
+            "step_id": 2,
+            "title": f"{tname} 前{limit}条明细样本",
+            "goal": "检索表内典型数据记录以便核查字段值分布",
+            "tables": [tname],
+            "sql": f"SELECT * FROM {identifier(tname)}{order_by} LIMIT {limit}",
+        })
+    else:
         dim = cat_cols[0]
         metric = num_cols[0]
         steps_out.append(
@@ -606,16 +629,6 @@ def _build_builtin_plan_and_sql(
                     f'ORDER BY "{metric}_合计" DESC\n'
                     f"LIMIT 15"
                 ),
-            }
-        )
-    else:
-        steps_out.append(
-            {
-                "step_id": 2,
-                "title": f"{tname} 前20条明细样本",
-                "goal": "检索表内典型数据记录以便核查字段值分布",
-                "tables": [tname],
-                "sql": f'SELECT * FROM "{tname}" LIMIT 20',
             }
         )
     return steps_out
@@ -647,7 +660,9 @@ def _build_builtin_insight(
         if highlights:
             # 优先挑可加指标作为主统计句；若全为比率/非可加列，则仅描述极值不求合计
             additive_h = [h for h in highlights if h.get("is_additive")]
-            top_h = additive_h[0] if additive_h else highlights[0]
+            priority = sr.get("primary_metric")
+            top_h = next((h for h in highlights if h["column"] == priority), None)
+            top_h = top_h or (additive_h[0] if additive_h else highlights[0])
             if top_h.get("is_additive") and "sum" in top_h:
                 line = (
                     f"**{title}**（共 {summary.get('row_count', len(rows))} 组）："
@@ -868,8 +883,16 @@ async def run_agent_analysis(
         await emit("stage", {"stage": "intent_recognition", "status": "running", "title": "正在识别分析意图并校验数据字段可行性..."})
 
     heuristic_missing = _detect_missing_fields_heuristic(query, schema_info)
+    exact_step = None
+    is_summary_only = _detect_summary_only_request(query, history_turns)
+    if (
+        not heuristic_missing and not is_summary_only and not lineage
+        and not re.search(r"上一轮|上次|刚才|上述|沿用|在此基础|同样|再按", query)
+    ):
+        checked_schema = await asyncio.to_thread(verify_order_keys, schema_info, query, db_path)
+        exact_step = plan_order_analysis(checked_schema, query)
     intent: Optional[Dict[str, Any]] = None
-    if llm_client.is_configured:
+    if llm_client.is_configured and not exact_step:
         intent = await llm_client.chat_json(
             system_prompt=(
                 "你是智能数据分析意图识别与可行性审查专家。请严格对照给定数据集 Schema 与历史上下文，解析用户问题并做两项预审：\n"
@@ -891,7 +914,7 @@ async def run_agent_analysis(
         intent = _detect_intent_heuristic(query, schema_info)
         intent["is_write_request"] = False
         intent["is_feasible"] = len(heuristic_missing) == 0
-        intent["is_summary_only"] = _detect_summary_only_request(query, history_turns)
+        intent["is_summary_only"] = is_summary_only
         intent["missing_fields"] = heuristic_missing
         intent["refusal_reason"] = (
             f"当前数据集「{dataset.name}」缺少回答该问题所必需的核心字段：{', '.join(heuristic_missing)}。"
@@ -910,7 +933,7 @@ async def run_agent_analysis(
             "为保证业务口径严谨，系统拒绝使用运费等无关字段构造代理指标。"
         )
 
-    intent["engine"] = llm_client.engine_label
+    intent["engine"] = "内置订单分析规则" if exact_step else llm_client.engine_label
     dt = int((time.perf_counter() - t0) * 1000)
 
     # 若 LLM 识别出写操作，同样在入口拦截
@@ -999,7 +1022,7 @@ async def run_agent_analysis(
         await emit("intent", intent)
 
     # ================= Step 1.5: 纯总结/复盘类追问（免重跑 SQL，严格遵守字数约束） =================
-    if (intent.get("is_summary_only") or _detect_summary_only_request(query, history_turns)) and history_turns:
+    if (intent.get("is_summary_only") or is_summary_only) and history_turns:
         t_sum = time.perf_counter()
         if emit:
             await emit("stage", {"stage": "ai_insight", "status": "running", "title": "正在综合前序轮次真实结论生成结构化复盘..."})
@@ -1049,8 +1072,8 @@ async def run_agent_analysis(
     if emit:
         await emit("stage", {"stage": "plan_generation", "status": "running", "title": "Agent 正在拆解分析步骤并生成 SQL..."})
 
-    planned_steps: Optional[List[Dict[str, Any]]] = None
-    if llm_client.is_configured:
+    planned_steps = [exact_step] if exact_step else None
+    if llm_client.is_configured and not exact_step:
         plan_resp = await llm_client.chat_json(
             system_prompt=(
                 "你是资深 SQLite 数据分析 Agent 规划师。请将用户分析目标拆解为 1~3 个递进式 SQLite 查询步骤，并为每步生成可直接执行的标准 SQLite SELECT 语句。\n"
@@ -1061,17 +1084,46 @@ async def run_agent_analysis(
                 "4. 【防多对多重复累加】按品类/商品等维度分组后，严禁对各组 COUNT(DISTINCT order_id) 直接二次 SUM() 当作全平台总订单数分母；全平台分母必须单独用子查询对原表 COUNT(DISTINCT order_id)。\n"
                 "5. 【多轮口径一致性】若当前问题是对上一轮的追问下钻，必须继承上一轮已确立的主指标口径（如 price vs item_total_value）与样本量过滤阈值（如 HAVING COUNT(DISTINCT order_id) >= 50），不得静默变更或丢弃。\n"
                 "6. 【大表性能】对 10 万行以上大表做自连接（如同订单跨品类组合）时，先用 CTE 按 order_id + category 去重，并用 HAVING COUNT(*) >= 2 过滤出多品类订单后再自连接。\n"
-                "7. 必须返回 JSON：{\"steps\": [{\"step_id\": 1, \"title\": \"步骤标题\", \"goal\": \"本步分析目的\", \"tables\": [\"表名\"], \"sql\": \"SELECT ...\"}]}"
+                "7. 同比必须比较上一年同一时间段。增长率分母是同期值，零基期或缺失时返回 NULL。"
+                "复购率先聚合到分组内的客户粒度，保留用户指定的门槛与分母。统计值的限定词必须反映到 WHERE、HAVING 或指标各自的公式中。\n"
+                "8. 无法确定指标、筛选或关联口径时返回 {\"clarification\": \"需要用户确认的业务口径\"}。"
+                "否则返回 JSON：{\"steps\": [{\"step_id\": 1, \"title\": \"步骤标题\", \"goal\": \"可核对的分子、分母及过滤口径\", \"tables\": [\"表名\"], \"sql\": \"SELECT ...\"}]}"
             ),
             user_prompt=(
                 f"数据集：{dataset.name}\nSchema：\n{schema_text}{history_context}\n\n"
                 f"用户问题：{query}\n识别意图：{json.dumps(intent, ensure_ascii=False)}"
             ),
         )
-        if plan_resp and isinstance(plan_resp.get("steps"), list) and plan_resp["steps"]:
-            planned_steps = plan_resp["steps"][:3]
+        if plan_resp and isinstance(plan_resp.get("steps"), list):
+            planned_steps = [
+                step for step in plan_resp["steps"][:3]
+                if isinstance(step, dict) and isinstance(step.get("sql"), str) and step["sql"].strip()
+            ]
+    else:
+        plan_resp = None
 
-    builtin_fallback_steps = _build_builtin_plan_and_sql(dataset, schema_info, query, intent)
+    clarification = plan_resp.get("clarification") if plan_resp else None
+    if not planned_steps and (clarification or needs_exact_plan(query, schema_info)):
+        message = clarification if isinstance(clarification, str) and clarification.strip() else (
+            "请确认分析的数据表、时间范围、分组字段，以及指标的分子和分母。"
+            "如果订单号在表里重复，还需要确认每行代表的业务粒度。"
+        )
+        intent["refusal_reason"] = message
+        insight = {"headline": "请补充上述分析口径后重试。", "key_findings": [], "recommendations": []}
+        await record_trace("plan_generation", "核对分析口径", "failed", 0, message)
+        if emit:
+            await emit("insight", insight)
+        return {
+            "intent": intent, "plan": [], "steps": [], "overall_insight": insight,
+            "followups": [], "trace": trace,
+            "duration_ms": int((time.perf_counter() - pipeline_start) * 1000),
+            "status": "needs_clarification",
+        }
+
+    builtin_fallback_steps = (
+        [exact_step] if exact_step else
+        _build_builtin_plan_and_sql(dataset, schema_info, query, intent) if not planned_steps else []
+    )
     if not planned_steps:
         planned_steps = builtin_fallback_steps
 
@@ -1106,11 +1158,7 @@ async def run_agent_analysis(
         raw_sql = clean_sql_text(step_spec.get("sql", ""))
 
         # 确定该步骤的安全回退 SQL（如 LLM 幻觉出错时兜底）
-        fallback_sql = (
-            builtin_fallback_steps[idx]["sql"]
-            if idx < len(builtin_fallback_steps)
-            else builtin_fallback_steps[0]["sql"]
-        )
+        fallback_sql = builtin_fallback_steps[idx]["sql"] if idx < len(builtin_fallback_steps) else None
 
         # 如果用户开启「模拟SQL错误纠错演示」，在第一步故意注入一个不存在的列名以直观演示自动纠错闭环
         demo_injected = False
@@ -1138,6 +1186,7 @@ async def run_agent_analysis(
             step_goal=step_goal,
             llm_client=llm_client,
             fallback_sql=fallback_sql,
+            prefer_fallback=bool(exact_step),
         )
         exec_ms = int((time.perf_counter() - t_exec) * 1000)
 
@@ -1221,6 +1270,8 @@ async def run_agent_analysis(
             "result_summary": compressed,
             "chart": chart_cfg,
         }
+        if step_spec.get("primary_metric"):
+            step_data["primary_metric"] = step_spec["primary_metric"]
         executed_steps.append(step_data)
         if emit:
             await emit("step_result", step_data)
@@ -1231,7 +1282,7 @@ async def run_agent_analysis(
         await emit("stage", {"stage": "ai_insight", "status": "running", "title": "AI 正在基于压缩摘要生成深度数据解读..."})
 
     overall_insight: Optional[Dict[str, Any]] = None
-    if llm_client.is_configured:
+    if llm_client.is_configured and not exact_step:
         bundle_parts = []
         for s in executed_steps:
             if not s["execution_success"]:

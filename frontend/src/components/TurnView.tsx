@@ -454,8 +454,18 @@ export const TurnView: React.FC<Props> = ({ turn, onSelectFollowup }) => {
           </div>
         )}
 
-        {/* 1. 分析意图识别 & Agent 分析计划（拒答或纯总结时若无计划则单列展示意图） */}
-        {turn.status !== 'refused_write_operation' && turn.status !== 'refused_missing_fields' && (
+        {turn.status === 'needs_clarification' && (
+          <div role="status" className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-4">
+            <div className="flex items-center gap-2 text-sm font-bold text-amber-900">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              请确认分析口径
+            </div>
+            <p className="text-xs leading-relaxed text-amber-800">{turn.intent?.refusal_reason}</p>
+          </div>
+        )}
+
+        {/* 1. 分析意图识别 & Agent 分析计划 */}
+        {!['refused_write_operation', 'refused_missing_fields', 'needs_clarification'].includes(turn.status) && (
         <div className={`grid grid-cols-1 ${turn.plan?.length ? 'lg:grid-cols-2' : ''} gap-3`}>
           {/* 意图识别卡片 */}
           <div className="rounded-xl border border-indigo-100 bg-gradient-to-br from-indigo-50/60 via-white to-white p-4 shadow-sm">

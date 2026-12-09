@@ -126,11 +126,20 @@ async def repair_sql_with_context(
     schema_info: List[Dict[str, Any]],
     llm_client: LLMClient,
     fallback_sql: Optional[str] = None,
+    prefer_fallback: bool = False,
 ) -> Dict[str, Any]:
     """
     尝试修复执行或校验失败的 SQL：
     优先使用配置的 LLM，其次使用规则纠错器与预设安全回退 SQL。
     """
+    if prefer_fallback and fallback_sql:
+        if clean_sql_text(fallback_sql) != clean_sql_text(failed_sql):
+            return {
+                "fixed_sql": clean_sql_text(fallback_sql),
+                "reason": "恢复已核对业务口径的查询",
+                "repair_source": "schema_rebuild",
+            }
+        return {"fixed_sql": "", "reason": "已核对口径的查询执行失败", "repair_source": "none"}
     if llm_client.is_configured:
         system_prompt = (
             "你是一位资深 SQLite SQL 排错与性能优化专家。请根据报错信息和真实表结构，修复失败或超时的 SELECT 查询。"
@@ -230,6 +239,7 @@ async def execute_sql_with_self_correction(
     llm_client: LLMClient,
     fallback_sql: Optional[str] = None,
     max_retries: Optional[int] = None,
+    prefer_fallback: bool = False,
 ) -> Dict[str, Any]:
     """
     执行 SQL 并内置「安全校验 -> 只读执行 -> 失败自动纠错重试」闭环。
@@ -282,6 +292,7 @@ async def execute_sql_with_self_correction(
                     schema_info,
                     llm_client,
                     fallback_sql=fallback_sql,
+                    prefer_fallback=prefer_fallback,
                 )
                 if repair_info["fixed_sql"]:
                     attempt_record["repair_applied"] = True
@@ -347,12 +358,13 @@ async def execute_sql_with_self_correction(
 
         if attempt_idx <= max_retries:
             repair_info = await repair_sql_with_context(
-                safe_sql,
+                current_sql if prefer_fallback else safe_sql,
                 err_msg,
                 step_goal,
                 schema_info,
                 llm_client,
                 fallback_sql=fallback_sql,
+                prefer_fallback=prefer_fallback,
             )
             if repair_info["fixed_sql"]:
                 attempt_record["repair_applied"] = True

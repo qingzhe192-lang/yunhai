@@ -19,7 +19,7 @@ RANK_COL_PATTERNS = re.compile(r"(^|_)(rank|rn|row_num|rownum|idx)(_|$)|(排名|
 
 NON_ADDITIVE_PATTERNS = re.compile(
     r"(rate|pct|percent|ratio|yoy|mom|qoq|share|margin|roi|avg|mean|aov|asp|arpu|score|rating|price|unit_price|rank|"
-    r"占比|比重|比例|增长率|增速|环比|同比|率|均值|平均|客单价|单价|评分|毛利率|排名|名次|得分)",
+    r"占比|比重|比例|增长率|增速|环比|同比|率|均值|平均|中位数|客单价|单价|评分|毛利率|排名|名次|得分|median)",
     re.IGNORECASE,
 )
 
