@@ -43,6 +43,9 @@ def infer_column_type(col_name: str, values: List[Any]) -> str:
 
     cname_lower = (col_name or "").lower()
 
+    if re.search(r"(?:^id$|_id$|编号$|订单号$|[一-龥]id$)", cname_lower):
+        return "category"
+
     if all(_is_number(v) for v in non_null):
         nums = [float(v) for v in non_null]
         all_int = all(float(n).is_integer() for n in nums)
@@ -113,7 +116,7 @@ def compress_query_result(
         }
 
     col_profiles: List[Dict[str, Any]] = []
-    label_col = None
+    label_cols = []
 
     for col in columns:
         vals = [r.get(col) for r in rows]
@@ -131,8 +134,8 @@ def compress_query_result(
             "distinct_count": len(set(str(v) for v in non_null)),
         }
 
-        if ctype in ("datetime", "category") and label_col is None:
-            label_col = col
+        if ctype in ("datetime", "category") and non_null:
+            label_cols.append(col)
 
         if ctype == "numeric" and non_null:
             nums = [float(v) for v in non_null]
@@ -151,6 +154,11 @@ def compress_query_result(
 
         col_profiles.append(profile)
 
+    def row_label(row):
+        if not label_cols:
+            return f"第{rows.index(row) + 1}行"
+        return " / ".join(str(row[col]) if row.get(col) is not None else "未匹配" for col in label_cols)
+
     # 提取关键数值列的高光极值（跳过排名/序号列，非可加列不附带 sum）
     numeric_highlights: List[Dict[str, Any]] = []
     for p in col_profiles:
@@ -167,9 +175,9 @@ def compress_query_result(
             "is_additive": p["is_additive"],
             "avg": p["avg"],
             "max": p["max"],
-            "max_label": str(max_row.get(label_col)) if label_col else f"第{rows.index(max_row)+1}行",
+            "max_label": row_label(max_row),
             "min": p["min"],
-            "min_label": str(min_row.get(label_col)) if label_col else f"第{rows.index(min_row)+1}行",
+            "min_label": row_label(min_row),
         }
         if p["is_additive"]:
             highlight["sum"] = p["sum"]

@@ -11,9 +11,9 @@ from time import perf_counter
 from fastapi.testclient import TestClient
 
 
-def _match_value(actual, expected):
+def _match_value(actual, expected, tolerance=0.005):
     if isinstance(expected, (int, float)):
-        return type(actual) in (int, float) and isclose(actual, expected, abs_tol=0.005, rel_tol=1e-9)
+        return type(actual) in (int, float) and isclose(actual, expected, abs_tol=tolerance, rel_tol=1e-9)
     return actual == expected
 
 
@@ -22,11 +22,14 @@ def _match_rows(step, case):
     columns = step["columns"]
     if len(columns) != len(case["gold_columns"]) or len(step["rows"]) != len(case["gold_rows"]):
         return False
+    if len(set(columns)) != len(columns) or any(set(row) != set(columns) for row in step["rows"]):
+        return False
     unmatched = [[row[column] for column in columns] for row in step["rows"]]
+    tolerances = [0.00005 if "discount" in name else 0.005 for name in case["gold_columns"]]
     for expected in case["gold_rows"]:
         candidates = enumerate(unmatched[:1] if case.get("ordered") else unmatched)
         for index, row in candidates:
-            if all(_match_value(value, target) for value, target in zip(row, expected)):
+            if all(_match_value(value, target, tol) for value, target, tol in zip(row, expected, tolerances, strict=True)):
                 unmatched.pop(index)
                 break
         else:
@@ -40,18 +43,21 @@ def _score(payload, case, elapsed):
     status_pass = payload["status"] == expected_status
     result = {"id": case["id"], "status": payload["status"], "status_pass": status_pass,
               "latency_ms": round(elapsed * 1000, 1)}
-    if case.get("status") == "needs_clarification":
-        result["passed"] = status_pass and not steps
-        return result
+    checks = [status_pass]
+    if case.get("intent") is not None:
+        actual_intent = payload.get("intent", {}).get("intent_type")
+        result.update(expected_intent=case["intent"], actual_intent=actual_intent,
+                      intent_pass=actual_intent == case["intent"])
+        checks.append(result["intent_pass"])
     if expected_status != "completed":
-        result["passed"] = status_pass and not steps
+        result["passed"] = all(checks) and not steps
         return result
 
     successful = [step for step in steps if step["execution_success"]]
     matching = [step for step in successful if _match_rows(step, case)]
-    checks = [status_pass, bool(matching)]
     result["sql_pass"] = bool(steps) and len(successful) == len(steps)
     result["result_pass"] = bool(matching)
+    checks.extend((result["sql_pass"], result["result_pass"]))
     if case.get("charts"):
         result["chart_pass"] = any(
             step["chart"]["recommended_type"] in case["charts"]

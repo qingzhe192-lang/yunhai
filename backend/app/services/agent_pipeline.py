@@ -10,7 +10,7 @@ from app.db.models import Dataset
 from app.services.chart_recommender import recommend_chart
 from app.services.dwd_builder import identifier, join_value
 from app.services.llm_client import LLMClient
-from app.services.order_analysis import needs_exact_plan, plan_order_analysis, verify_order_keys
+from app.services.order_analysis import describe_period, needs_exact_plan, plan_order_analysis
 from app.services.result_compressor import compress_query_result
 from app.services.sql_executor import execute_sql_with_self_correction
 from app.services.sql_guard import clean_sql_text
@@ -113,7 +113,10 @@ def _detect_intent_heuristic(query: str, schema_info: List[Dict[str, Any]]) -> D
     if any(k in q for k in ["趋势", "变化", "每月", "逐月", "按月", "增长", "走势", "时间", "同比", "环比"]):
         intent_type = "trend"
         intent_label = "时间趋势分析"
-    elif any(k in q for k in ["占比", "比例", "结构", "构成", "份额"]):
+    elif re.search(r"复购|重复购买|中位数|(?:比较|对比).*退货率", q) and not re.search(r"原因|为什么|异常", q):
+        intent_type = "comparison"
+        intent_label = "多维度对比分析"
+    elif re.search(r"占比|比例|结构|构成|份额|占.*百分比", q):
         intent_type = "composition"
         intent_label = "结构占比分析"
     elif any(k in q for k in ["排行", "排名", "top", "Top", "TOP", "前几", "最高", "最多", "最好", "最差"]):
@@ -125,7 +128,7 @@ def _detect_intent_heuristic(query: str, schema_info: List[Dict[str, Any]]) -> D
     elif any(k in q for k in ["相关", "关系", "影响", "客单价", "留存与"]):
         intent_type = "correlation"
         intent_label = "多指标对比与关联分析"
-    elif any(k in q for k in ["明细", "列表", "列出", "查看前", "样本", "记录"]):
+    elif re.search(r"明细|列表|查看前|样本|记录", q) or ("列出" in q and not re.search(r"按.+列出|各.+|订单数|合计", q)):
         intent_type = "detail"
         intent_label = "数据明细检索"
     else:
@@ -139,10 +142,9 @@ def _detect_intent_heuristic(query: str, schema_info: List[Dict[str, Any]]) -> D
         for c in tbl.get("columns", []):
             cname = c["name"]
             cdesc = c.get("description", "")
-            combined = f"{cname} {cdesc}".lower()
             ctype = (c.get("type") or "").upper()
             if any(w in q_lower for w in [cname.lower()] + [p for p in re.split(r"[\s,/()（）]+", cdesc.lower()) if len(p) >= 2]):
-                if any(nt in ctype for nt in ("INT", "REAL", "FLOAT", "NUM", "DOUBLE")) and not cname.endswith("_id"):
+                if any(nt in ctype for nt in ("INT", "REAL", "FLOAT", "NUM", "DOUBLE")) and not re.search(r"(?:_id|编号|订单号|id)$", cname.lower()):
                     metrics.append(cdesc or cname)
                 else:
                     dimensions.append(cdesc or cname)
@@ -169,7 +171,7 @@ def _detect_intent_heuristic(query: str, schema_info: List[Dict[str, Any]]) -> D
     if not dimensions:
         dimensions = ["主分析维度"]
 
-    time_range = "2025年全年" if any(t in q for t in ["2025", "全年", "各月", "每月"]) else "全量数据周期"
+    time_range = describe_period(q) or "全量数据周期"
     filters = []
     for fkw in ["已完成", "已退货", "抖音直播", "旗舰版", "旗舰店", "华东", "在线教育"]:
         if fkw in q:
@@ -657,10 +659,17 @@ def _build_builtin_insight(
             key_findings.append(f"**{title}**：未查询到符合条件的数据记录，建议放宽筛选条件后复查。")
             continue
 
+        priority = sr.get("primary_metric")
+        if priority and all(row.get(priority) is None for row in rows):
+            key_findings.append(f"**{title}** 的 `{priority}` 缺少可计算的有效值。{sr.get('goal', '')}")
+            continue
+        if len(rows) == 1:
+            values = "，".join(f"{key} {value if value is not None else '无有效值'}" for key, value in rows[0].items())
+            key_findings.append(f"**{title}**，{values}。")
+            continue
         if highlights:
             # 优先挑可加指标作为主统计句；若全为比率/非可加列，则仅描述极值不求合计
             additive_h = [h for h in highlights if h.get("is_additive")]
-            priority = sr.get("primary_metric")
             top_h = next((h for h in highlights if h["column"] == priority), None)
             top_h = top_h or (additive_h[0] if additive_h else highlights[0])
             if top_h.get("is_additive") and "sum" in top_h:
@@ -884,15 +893,15 @@ async def run_agent_analysis(
 
     heuristic_missing = _detect_missing_fields_heuristic(query, schema_info)
     exact_step = None
+    order_issue = None
     is_summary_only = _detect_summary_only_request(query, history_turns)
     if (
-        not heuristic_missing and not is_summary_only and not lineage
+        not heuristic_missing and not is_summary_only
         and not re.search(r"上一轮|上次|刚才|上述|沿用|在此基础|同样|再按", query)
     ):
-        checked_schema = await asyncio.to_thread(verify_order_keys, schema_info, query, db_path)
-        exact_step = plan_order_analysis(checked_schema, query)
+        exact_step, order_issue = await asyncio.to_thread(plan_order_analysis, schema_info, query, db_path, lineage)
     intent: Optional[Dict[str, Any]] = None
-    if llm_client.is_configured and not exact_step:
+    if llm_client.is_configured and not exact_step and not order_issue:
         intent = await llm_client.chat_json(
             system_prompt=(
                 "你是智能数据分析意图识别与可行性审查专家。请严格对照给定数据集 Schema 与历史上下文，解析用户问题并做两项预审：\n"
@@ -933,7 +942,10 @@ async def run_agent_analysis(
             "为保证业务口径严谨，系统拒绝使用运费等无关字段构造代理指标。"
         )
 
-    intent["engine"] = "内置订单分析规则" if exact_step else llm_client.engine_label
+    if exact_step:
+        intent["filters"] = exact_step["filters"]
+        intent["rewritten_goal"] = exact_step["goal"]
+    intent["engine"] = "内置订单分析规则" if exact_step or order_issue else llm_client.engine_label
     dt = int((time.perf_counter() - t0) * 1000)
 
     # 若 LLM 识别出写操作，同样在入口拦截
@@ -1073,7 +1085,7 @@ async def run_agent_analysis(
         await emit("stage", {"stage": "plan_generation", "status": "running", "title": "Agent 正在拆解分析步骤并生成 SQL..."})
 
     planned_steps = [exact_step] if exact_step else None
-    if llm_client.is_configured and not exact_step:
+    if llm_client.is_configured and not exact_step and not order_issue:
         plan_resp = await llm_client.chat_json(
             system_prompt=(
                 "你是资深 SQLite 数据分析 Agent 规划师。请将用户分析目标拆解为 1~3 个递进式 SQLite 查询步骤，并为每步生成可直接执行的标准 SQLite SELECT 语句。\n"
@@ -1102,7 +1114,7 @@ async def run_agent_analysis(
     else:
         plan_resp = None
 
-    clarification = plan_resp.get("clarification") if plan_resp else None
+    clarification = order_issue or (plan_resp.get("clarification") if plan_resp else None)
     if not planned_steps and (clarification or needs_exact_plan(query, schema_info)):
         message = clarification if isinstance(clarification, str) and clarification.strip() else (
             "请确认分析的数据表、时间范围、分组字段，以及指标的分子和分母。"
@@ -1282,7 +1294,7 @@ async def run_agent_analysis(
         await emit("stage", {"stage": "ai_insight", "status": "running", "title": "AI 正在基于压缩摘要生成深度数据解读..."})
 
     overall_insight: Optional[Dict[str, Any]] = None
-    if llm_client.is_configured and not exact_step:
+    if llm_client.is_configured and not exact_step and not order_issue:
         bundle_parts = []
         for s in executed_steps:
             if not s["execution_success"]:

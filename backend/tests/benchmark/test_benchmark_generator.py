@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 
+from .evaluate import _score
 from .generate_benchmark import generate
 from .modeling_cases import write_modeling_cases
 
@@ -68,3 +69,16 @@ def test_modeling_cases_check_data_quality_and_business_values(tmp_path):
             for row in result["rows"]:
                 payments.setdefault(row["order_id"], []).append(row["payment"])
             assert payments == case["payments"], case["name"]
+
+
+def test_score_checks_intent_all_steps_and_metric_precision():
+    case = {"id": "ratio", "intent": "comparison", "gold_columns": ["avg_discount"], "gold_rows": [[0.1245]]}
+    step = {"execution_success": True, "columns": ["折扣率"], "rows": [{"折扣率": 0.1245}]}
+    response = {"status": "completed", "intent": {"intent_type": "comparison"}, "steps": [step]}
+    assert _score(response, case, 0)["passed"]
+    incorrect = _score({**response, "intent": {"intent_type": "detail"}}, case, 0)
+    assert incorrect["result_pass"] and not incorrect["intent_pass"] and not incorrect["passed"]
+    partial = _score({**response, "steps": [step, {"execution_success": False}]}, case, 0)
+    assert partial["result_pass"] and not partial["sql_pass"] and not partial["passed"]
+    rounded = {**step, "rows": [{"折扣率": 0.12}]}
+    assert not _score({**response, "steps": [rounded]}, case, 0)["passed"]
